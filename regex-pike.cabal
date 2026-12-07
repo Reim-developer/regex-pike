@@ -14,8 +14,13 @@ license:            Apache-2.0
 license-file:       LICENSE
 author:             Scheherazade
 maintainer:         Scheherazade <contact.kaxtr@gmail.com>
+homepage:           https://github.com/Reim-developer/regex-pike
+bug-reports:        https://github.com/Reim-developer/regex-pike/issues
 category:           Text
 build-type:         Simple
+tested-with:        GHC == 9.8.4
+                    GHC == 9.10.3
+                    GHC == 9.12.2
 extra-doc-files:    README.md
                     CHANGELOG.md
                     performance.md
@@ -28,7 +33,7 @@ source-repository head
   location: https://github.com/Reim-developer/regex-pike.git
 
 common warnings
-  ghc-options: -Wall -O2
+  ghc-options: -Wall -Wcompat
 
 library
   import:          warnings
