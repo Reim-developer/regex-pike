@@ -57,6 +57,7 @@ module Text.Regex.Pike
 import qualified Data.ByteString as BS
 import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
+import Data.Text.Encoding.Error (lenientDecode)
 import qualified Data.Vector as V
 
 import Text.Regex.Pike.AST (Flags (..), defaultFlags)
@@ -218,16 +219,22 @@ namedGroupText m name = do
 
 -- | Slice a byte span out of the UTF-8 encoding of the input.
 -- The encoding is computed once per search and carried in the
--- 'Match'; slicing must not re-encode the input.
+-- 'Match'; slicing must not re-encode the input. Span
+-- endpoints are code-point boundaries in a validated encoding,
+-- so decoding cannot fail; the lenient fallback keeps the
+-- function total.
 sliceBytes :: BS.ByteString -> Int -> Int -> T.Text
 sliceBytes bytes s e =
-  TE.decodeUtf8 (BS.take (e - s) (BS.drop s bytes))
+  case TE.decodeUtf8' (BS.take (e - s) (BS.drop s bytes)) of
+    Right t -> t
+    Left _ -> TE.decodeUtf8With lenientDecode (BS.take (e - s) (BS.drop s bytes))
 
 toMatch :: Regex -> T.Text -> BS.ByteString -> VMResult -> Match
 toMatch re input bytes res =
   let slots = vmrByteCaps res
       cslots = vmrCharCaps res
-      pairs xs = [(xs !! (2 * i), xs !! (2 * i + 1)) | i <- [0 .. length xs `div` 2 - 1]]
+      pairs (a : b : rest) = (a, b) : pairs rest
+      pairs _ = []
       bspans =
         V.fromList
           [ if s >= 0 && e >= 0 then Just (Span s e) else Nothing
@@ -267,11 +274,12 @@ searchFrom re input bytes startB startC light =
       | progAnchored prog = Anchored
       | not (null prefixes) =
           Prefiltered
-            (foldl unionB [] (map (\p -> [BS.head p]) prefixes))
+            (foldl unionB [] (map firstByteOf prefixes))
             prefixes
       | not (null firstBs) = Prefiltered firstBs []
       | otherwise = Unanchored
     unionB a b = a ++ [x | x <- b, x `notElem` a]
+    firstByteOf p = maybe [] (\(b, _) -> [b]) (BS.uncons p)
 
 -- | Whether the pattern matches anywhere in the text.
 isMatch :: Regex -> T.Text -> Bool
@@ -379,8 +387,16 @@ parseTemplate t = go (T.unpack t) []
         || (c >= 'A' && c <= 'Z')
         || c `elem` ['_', '.', '[', ']']
     refPart name
-      | all (\c -> c >= '0' && c <= '9') name = TGroup (read name)
+      | not (null name) && all (\c -> c >= '0' && c <= '9') name =
+          TGroup (parseGroupIndex name)
       | otherwise = TNamed (T.pack name)
+    -- Saturating decimal parse: an index past the group count
+    -- is rejected or expands to empty downstream, so values
+    -- saturate well above any real group count instead of
+    -- overflowing.
+    parseGroupIndex = foldl step 0
+      where
+        step acc c = min 1000000000 (acc * 10 + (fromEnum c - fromEnum '0'))
 
 expandTemplate ::
   Bool -> Regex -> [TemplatePart] -> Match -> Either Error T.Text
@@ -419,13 +435,11 @@ replaceAllWith f re input = do
   where
     bytes = TE.encodeUtf8 input
     go lastEnd [] =
-      Right [TE.decodeUtf8 (BS.drop lastEnd bytes)]
+      Right [sliceBytes bytes lastEnd (BS.length bytes)]
     go lastEnd (m : rest) = do
       replacement <- f m
       let Span s e = matchSpan m
-          before =
-            TE.decodeUtf8
-              (BS.take (s - lastEnd) (BS.drop lastEnd bytes))
+          before = sliceBytes bytes lastEnd s
       rest' <- go e rest
       pure (before : replacement : rest')
 
@@ -474,7 +488,7 @@ splitWith opts re input =
   applyLimit (go 0 (findAll re input))
   where
     bytes = TE.encodeUtf8 input
-    piece s e = TE.decodeUtf8 (BS.take (e - s) (BS.drop s bytes))
+    piece s e = sliceBytes bytes s e
     go lastEnd [] = [piece lastEnd (BS.length bytes)]
     go lastEnd (m : rest) =
       let Span s e = matchSpan m

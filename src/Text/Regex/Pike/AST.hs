@@ -360,7 +360,10 @@ unionBytes :: [Word8] -> [Word8] -> [Word8]
 unionBytes a b = a ++ [x | x <- b, x `notElem` a]
 
 firstBytesOfCps :: [Word32] -> [Word8]
-firstBytesOfCps = foldl unionBytes [] . map (\c -> [BS.head (encodeCp c)])
+firstBytesOfCps = foldl unionBytes [] . map firstByteOfCp
+  where
+    firstByteOfCp c =
+      maybe [] (\(b, _) -> [b]) (BS.uncons (encodeCp c))
 
 firstBytesOfRanges :: Ranges -> [Word8]
 firstBytesOfRanges rs =
