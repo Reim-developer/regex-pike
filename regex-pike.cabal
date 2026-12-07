@@ -60,6 +60,7 @@ test-suite regex-pike-test
     Regressions
     Regressions.R001_ReversedProgramOrder
     Regressions.R002_StarLoopBack
+    Regressions.R003_PrefilterQuadratic
   hs-source-dirs:  test
   build-depends:
     base,
