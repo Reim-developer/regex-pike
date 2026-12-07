@@ -27,6 +27,8 @@ import Data.Word (Word32, Word64, Word8)
 import Text.Regex.Pike.AST (AssertKind (..))
 import Text.Regex.Pike.Unicode (Ranges, mergeRanges)
 
+-- | A VM instruction. Instructions are stored packed into
+-- 64-bit words in @Program@; see 'decodeInst'.
 data Inst
   = IChar !Word32
   | -- | Dot: dot-all flag, CRLF flag.
@@ -64,6 +66,7 @@ encodeInst inst = case inst of
     boolBit True = 1
     boolBit False = 0
 
+-- | Decode a packed instruction word.
 decodeInst :: Word64 -> Inst
 decodeInst w =
   let op = w `shiftR` 56
@@ -188,5 +191,6 @@ data Program = Program
   }
   deriving (Show)
 
+-- | Number of instructions in the program.
 programSize :: Program -> Int
 programSize = VU.length . progInsts

@@ -245,6 +245,7 @@ module Text.Regex.Pike.Unicode.Tables
 
 import Data.Word (Word32)
 
+-- | Unicode version of the generated property tables.
 unicodeVersion :: String
 unicodeVersion = "{UCD_VERSION}"
 """

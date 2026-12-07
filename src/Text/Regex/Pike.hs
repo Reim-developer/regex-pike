@@ -10,6 +10,17 @@
 --
 -- Matches report spans in both byte offsets (into the UTF-8
 -- encoding of the input) and code-point offsets.
+--
+-- Compilation failure is a value; 'renderError' renders it
+-- against the pattern with a caret at the error span:
+--
+-- >>> either (T.lines . renderError "a[") (const []) (compile "a[")
+-- ["unclosed character class","    a[","      ^"]
+--
+-- $setup
+-- >>> :set -XOverloadedStrings
+-- >>> import Text.Regex.Pike
+-- >>> import qualified Data.Text as T
 module Text.Regex.Pike
   ( -- * Compilation
     Regex
@@ -105,6 +116,8 @@ data Options = Options
   }
   deriving (Eq, Show)
 
+-- | Default compilation options: Unicode mode on, every
+-- other flag off, program-size cap 100000 instructions.
 defaultOptions :: Options
 defaultOptions =
   Options
@@ -132,6 +145,12 @@ optionsToFlags o =
     }
 
 -- | Compile a pattern with default options.
+--
+-- >>> fmap patternText (compile "a+")
+-- Right "a+"
+--
+-- >>> either errorMessage (const "compiled") (compile "a[")
+-- "unclosed character class"
 compile :: T.Text -> Either Error Regex
 compile = compileWith defaultOptions
 
@@ -157,7 +176,7 @@ compileBytes opts bytes =
     Just off -> Left (InvalidUtf8 off)
     Nothing -> compileWith opts (TE.decodeUtf8 bytes)
 
--- | The pattern text a 'Regex' was compiled from.
+-- | The pattern text a @Regex@ was compiled from.
 patternText :: Regex -> T.Text
 patternText = rePattern
 
@@ -212,6 +231,10 @@ namedGroup m name =
     firstJust (Nothing : rest) = firstJust rest
 
 -- | Text of a named capture group.
+--
+-- >>> let Right re = compile "(?<user>[a-z]+)@(\\w+)"
+-- >>> find re "mail bob@example now" >>= \m -> namedGroupText m "user"
+-- Just "bob"
 namedGroupText :: Match -> T.Text -> Maybe T.Text
 namedGroupText m name = do
   Span s e <- namedGroup m name
@@ -219,7 +242,7 @@ namedGroupText m name = do
 
 -- | Slice a byte span out of the UTF-8 encoding of the input.
 -- The encoding is computed once per search and carried in the
--- 'Match'; slicing must not re-encode the input. Span
+-- @Match@; slicing must not re-encode the input. Span
 -- endpoints are code-point boundaries in a validated encoding,
 -- so decoding cannot fail; the lenient fallback keeps the
 -- function total.
@@ -289,6 +312,12 @@ isMatch re input =
     Nothing -> False
 
 -- | The leftmost-first match in the text, if any.
+--
+-- >>> let Right re = compile "(?<user>[a-z]+)@(\\w+)"
+-- >>> fmap matchText (find re "mail bob@example now")
+-- Just "bob@example"
+-- >>> fmap matchSpan (find re "mail bob@example now")
+-- Just (Span {spanStart = 5, spanEnd = 16})
 find :: Regex -> T.Text -> Maybe Match
 find re input = searchFrom re input (TE.encodeUtf8 input) 0 0 False
 
@@ -297,6 +326,10 @@ find re input = searchFrom re input (TE.encodeUtf8 input) 0 0 False
 -- search advances by one code point. An empty match whose end
 -- equals the end of the preceding match is not reported; the
 -- search advances by one code point instead.
+--
+-- >>> let Right re = compile "[a-z][0-9]"
+-- >>> map matchText (findAll re "a1 b2 c")
+-- ["a1","b2"]
 findAll :: Regex -> T.Text -> [Match]
 findAll re input = go 0 0 Nothing
   where
@@ -446,6 +479,10 @@ replaceAllWith f re input = do
 -- | Replace every match using a template: @$1@, @${name}@, @$0@
 -- for the whole match, @$$@ for a literal @$@. References to
 -- unknown groups expand to the empty string.
+--
+-- >>> let Right re = compile "(a+)(b+)"
+-- >>> replace re "$2$1" "aabb"
+-- "bbaa"
 replace :: Regex -> T.Text -> T.Text -> T.Text
 replace re template input =
   case replaceAllWith (expandTemplate False re (parseTemplate template)) re input of
@@ -474,6 +511,8 @@ data SplitOptions = SplitOptions
   }
   deriving (Eq, Show)
 
+-- | Default split options: no piece limit, capture texts
+-- not inserted.
 defaultSplitOptions :: SplitOptions
 defaultSplitOptions =
   SplitOptions {soLimit = Nothing, soIncludeCaptures = False}
