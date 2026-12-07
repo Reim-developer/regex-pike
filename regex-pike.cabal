@@ -78,6 +78,7 @@ test-suite regex-pike-test
     Regressions.R012_PlusEmptyIteration
     Regressions.R013_ZeroRepeatGroups
     Regressions.R014_StarEntrySplit
+    Regressions.R015_TemplateEmptyRef
   hs-source-dirs:  test
   build-depends:
     base,
