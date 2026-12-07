@@ -1,0 +1,52 @@
+cabal-version:      3.0
+name:               regex-pike
+version:            0.1.0
+synopsis:           Linear-time regular expressions (Pike VM) with leftmost-first semantics
+description:
+  A pure-Haskell regular expression engine with a linear-time
+  guarantee. Patterns use the RE2/Rust-@regex@ syntax class with
+  leftmost-first (Perl-style) capture semantics, Unicode character
+  classes, and match spans in both byte and code-point offsets.
+  Matching is a Pike VM (Thompson NFA simulation) and runs in
+  O(mn) time on every input; backreferences and lookaround are
+  rejected at compile time.
+license:            Apache-2.0
+license-file:       LICENSE
+author:             Scheherazade
+maintainer:         Scheherazade <contact.kaxtr@gmail.com>
+category:           Text
+build-type:         Simple
+extra-doc-files:    README.md
+                    CHANGELOG.md
+                    performance.md
+                    NOTICE
+
+common warnings
+  ghc-options: -Wall -O2
+
+library
+  import:          warnings
+  exposed-modules:
+    Text.Regex.Pike
+    Text.Regex.Pike.Internal
+  other-modules:
+    Text.Regex.Pike.AST
+    Text.Regex.Pike.Compiler
+    Text.Regex.Pike.Error
+    Text.Regex.Pike.Parser
+    Text.Regex.Pike.Prefilter
+    Text.Regex.Pike.Program
+    Text.Regex.Pike.Unicode
+    Text.Regex.Pike.Unicode.Tables
+    Text.Regex.Pike.Utf8
+    Text.Regex.Pike.VM
+  hs-source-dirs:  src
+  build-depends:
+    base       >= 4.18 && < 5,
+    bytestring >= 0.11 && < 0.13,
+    containers >= 0.6  && < 0.9,
+    mtl        >= 2.3  && < 2.4,
+    text       >= 2.0  && < 2.2,
+    vector     >= 0.13 && < 0.14
+  default-language: Haskell2010
+  default-extensions: BangPatterns, OverloadedStrings

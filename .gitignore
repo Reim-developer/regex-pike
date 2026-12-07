@@ -1,0 +1,6 @@
+dist-newstyle/
+cabal.project.local
+.local-lib/
+data/ucd/
+*.hi
+*.o
