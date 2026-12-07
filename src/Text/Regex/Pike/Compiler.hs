@@ -184,7 +184,7 @@ compileNode (AClass expr ci uni) _ = do
       i <- classIndex rs
       emitLabeled (EClass i)
 compileNode (AAssert kind) _ = emitLabeled (EAssert kind)
-compileNode (ACapture idx _ e) next = do
+compileNode (ACapture idx _ e) _next = do
   endSave <- emitLabeled (ESave (2 * idx + 1))
   _ <- compileNode e endSave
   emitLabeled (ESave (2 * idx))

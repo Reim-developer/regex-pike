@@ -171,11 +171,12 @@ directFindAll prog bytes = go 0 0 Nothing
         Just res ->
           let caps = pairs (vmrByteCaps res)
               ccaps = pairs (vmrCharCaps res)
-              whole = head caps
+              whole = case caps of (c : _) -> c; [] -> Nothing
+              cwhole = case ccaps of (c : _) -> c; [] -> Nothing
               m =
                 OracleMatch
                   { omSpan = maybe (0, 0) id whole
-                  , omCharSpan = maybe (0, 0) id (head ccaps)
+                  , omCharSpan = maybe (0, 0) id cwhole
                   , omCaptures = caps
                   , omCharCaptures = ccaps
                   }

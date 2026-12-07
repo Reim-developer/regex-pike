@@ -52,7 +52,7 @@ genRepeat depth = do
       pure (atom <> q <> lazyMark)
     counted atom = do
       n <- chooseInt (0, 3)
-      form <- elements ["exact", "open", "range"]
+      form <- elements ["exact", "open", "range" :: T.Text]
       lazyMark <- elements ["", "?"]
       let body = case form of
             "exact" -> "{" <> showT n <> "}"

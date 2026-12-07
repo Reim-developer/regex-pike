@@ -734,7 +734,7 @@ parseHexEscape start kind = do
   value <- case mc of
     Just 123 -> do
       void advance
-      v <- hexDigits start 0 0
+      v <- hexDigits start (0 :: Word32) (0 :: Int)
       mc2 <- peekCp
       case mc2 of
         Just 125 -> advance >> pure v
@@ -744,10 +744,10 @@ parseHexEscape start kind = do
             (BadEscape "unclosed hexadecimal literal")
     _ -> do
       let count = case kind of
-            120 -> 2
+            120 -> 2 :: Int
             117 -> 4
             _ -> 8
-      fixedHex start count 0
+      fixedHex start count (0 :: Word32)
   if value > 0x10FFFF || (value >= 0xD800 && value <= 0xDFFF)
     then do
       sp <- spanFrom start
@@ -765,7 +765,7 @@ parseHexEscape start kind = do
                 (Span s (s + 2))
                 (BadEscape "hexadecimal literal is incomplete")
           | otherwise -> pure acc
-    fixedHex s 0 acc = pure acc
+    fixedHex _s 0 acc = pure acc
     fixedHex s k acc = do
       mc <- peekCp
       case mc of

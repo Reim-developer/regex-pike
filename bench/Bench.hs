@@ -84,7 +84,7 @@ bestOf3 :: (Int -> Int) -> IO (Int, Double)
 bestOf3 compute = do
   _ <- evaluate (force (compute 0))
   rs <- mapM (\i -> timeIt (pure (compute i))) [1 .. 3 :: Int]
-  pure (fst (head rs), minimum (map snd rs))
+  pure (case rs of (r : _) -> fst r; [] -> 0, minimum (map snd rs))
 
 -- | Rotate a list by the run index; used to keep timed
 -- computations index-dependent.
