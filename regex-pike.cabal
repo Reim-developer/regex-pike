@@ -20,6 +20,8 @@ extra-doc-files:    README.md
                     CHANGELOG.md
                     performance.md
                     NOTICE
+extra-source-files: scripts/fetch_ucd.py
+                    scripts/gen_unicode.py
 
 source-repository head
   type:     git
