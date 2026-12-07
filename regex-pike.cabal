@@ -95,3 +95,51 @@ executable differential
   default-language: Haskell2010
   default-extensions: OverloadedStrings
 
+executable example-basic
+  main-is:         Basic.hs
+  hs-source-dirs:  examples
+  build-depends:   base, regex-pike, text
+  default-language: Haskell2010
+  default-extensions: OverloadedStrings
+
+executable example-captures
+  main-is:         Captures.hs
+  hs-source-dirs:  examples
+  build-depends:   base, regex-pike, text
+  default-language: Haskell2010
+  default-extensions: OverloadedStrings
+
+executable example-findall
+  main-is:         FindAll.hs
+  hs-source-dirs:  examples
+  build-depends:   base, regex-pike, text
+  default-language: Haskell2010
+  default-extensions: OverloadedStrings
+
+executable example-replace
+  main-is:         Replace.hs
+  hs-source-dirs:  examples
+  build-depends:   base, regex-pike, text
+  default-language: Haskell2010
+  default-extensions: OverloadedStrings
+
+executable example-unicode
+  main-is:         Unicode.hs
+  hs-source-dirs:  examples
+  build-depends:   base, regex-pike, text
+  default-language: Haskell2010
+  default-extensions: OverloadedStrings
+
+executable example-flags
+  main-is:         Flags.hs
+  hs-source-dirs:  examples
+  build-depends:   base, regex-pike, text
+  default-language: Haskell2010
+  default-extensions: OverloadedStrings
+
+executable example-errors
+  main-is:         Errors.hs
+  hs-source-dirs:  examples
+  build-depends:   base, regex-pike, text
+  default-language: Haskell2010
+  default-extensions: OverloadedStrings
