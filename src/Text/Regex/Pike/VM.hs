@@ -6,8 +6,11 @@
 -- which bounds work per input code point by the program size and
 -- gives the $O(mn)$ guarantee. Epsilon closure is an explicit-stack
 -- loop; stack frames are program counters and capture-restore
--- records. Capture storage is flat and row-major: row @pc@ holds
--- the captures of the highest-priority thread at @pc@.
+-- records. Capture storage is flat and row-major: row @pc@ of a
+-- thread list's bank holds the captures of the highest-priority
+-- thread at @pc@ in that list. Banks swap with the lists, so a
+-- thread advanced into the next list never overwrites the row
+-- of a same-pc thread still pending in the current list.
 --
 -- Semantics are leftmost-first: when a thread reaches 'IMatch',
 -- lower-priority threads are cut, higher-priority threads already
@@ -85,8 +88,14 @@ runVMCounted prog input startB startC mode light = runST $ do
   clist0 <- MVU.new n :: ST s (MVU.MVector s Int)
   nlist0 <- MVU.new n :: ST s (MVU.MVector s Int)
   seen <- MVU.replicate n 0 :: ST s (MVU.MVector s Int)
-  capsB <- MVU.replicate (n * slots) (-1) :: ST s (MVU.MVector s Int)
-  capsC <- MVU.replicate (n * slots) (-1) :: ST s (MVU.MVector s Int)
+  -- Capture rows are banked per thread list: a thread advanced
+  -- into the next list must not overwrite the capture row of a
+  -- same-pc thread still pending in the current list (its
+  -- snapshot is taken later in the same pass).
+  capsB0 <- MVU.replicate (n * slots) (-1) :: ST s (MVU.MVector s Int)
+  capsC0 <- MVU.replicate (n * slots) (-1) :: ST s (MVU.MVector s Int)
+  capsB1 <- MVU.replicate (n * slots) (-1) :: ST s (MVU.MVector s Int)
+  capsC1 <- MVU.replicate (n * slots) (-1) :: ST s (MVU.MVector s Int)
   workB <- MVU.replicate slots (-1) :: ST s (MVU.MVector s Int)
   workC <- MVU.replicate slots (-1) :: ST s (MVU.MVector s Int)
   bestB <- MVU.replicate slots (-1) :: ST s (MVU.MVector s Int)
@@ -103,37 +112,37 @@ runVMCounted prog input startB startC mode light = runST $ do
                 v <- MVU.unsafeRead src (rowOff + s)
                 MVU.unsafeWrite dst s v
                 go (s + 1)
-      commitRow pc = go 0
+      commitRow dstB dstC pc = go 0
         where
           go s
             | s >= slots = pure ()
             | otherwise = do
                 vb <- MVU.unsafeRead workB s
-                MVU.unsafeWrite capsB (pc * slots + s) vb
+                MVU.unsafeWrite dstB (pc * slots + s) vb
                 vc <- MVU.unsafeRead workC s
-                MVU.unsafeWrite capsC (pc * slots + s) vc
+                MVU.unsafeWrite dstC (pc * slots + s) vc
                 go (s + 1)
-      snapshot pc = go 0
+      snapshot srcB srcC pc = go 0
         where
           go s
             | s >= slots = pure ()
             | otherwise = do
-                vb <- MVU.unsafeRead capsB (pc * slots + s)
+                vb <- MVU.unsafeRead srcB (pc * slots + s)
                 MVU.unsafeWrite bestB s vb
-                vc <- MVU.unsafeRead capsC (pc * slots + s)
+                vc <- MVU.unsafeRead srcC (pc * slots + s)
                 MVU.unsafeWrite bestC s vc
                 go (s + 1)
       pushPc sp pc = do
         MVU.unsafeWrite stackTag sp 0
         MVU.unsafeWrite stackA sp pc
-      addThread list gen len0 pc0 srcRow posB posC prevCp nextCp nextNextCp = do
+      addThread dstB dstC srcB srcC list gen len0 pc0 srcRow posB posC prevCp nextCp nextNextCp = do
         if srcRow < 0
           then do
             MVU.set workB (-1)
             MVU.set workC (-1)
           else do
-            copyRow capsB workB (srcRow * slots)
-            copyRow capsC workC (srcRow * slots)
+            copyRow srcB workB (srcRow * slots)
+            copyRow srcC workC (srcRow * slots)
         pushPc 0 pc0
         closure list gen 1 len0
         where
@@ -199,10 +208,10 @@ runVMCounted prog input startB startC mode light = runST $ do
                             | otherwise -> closure lst g sp' len
             where
               commit pc = do
-                commitRow pc
+                commitRow dstB dstC pc
                 MVU.unsafeWrite lst len pc
                 closure lst g (sp - 1) (len + 1)
-      process clist clistLen nlist ngen bp cpCount nextCp nextLen nextNextCp nextNextNextCp steps0 =
+      process clist clistB clistC clistLen nlist nlistB nlistC ngen bp cpCount nextCp nextLen nextNextCp nextNextNextCp steps0 =
         go 0 0 False steps0
         where
           posB' = bp + nextLen
@@ -232,7 +241,7 @@ runVMCounted prog input startB startC mode light = runST $ do
                         advance pc
                     | otherwise -> go (i + 1) nlen matched (steps + 1)
                   IMatch -> do
-                    snapshot pc
+                    snapshot clistB clistC pc
                     if longest
                       then go (i + 1) nlen True (steps + 1)
                       else pure (nlen, True, steps + 1)
@@ -241,6 +250,10 @@ runVMCounted prog input startB startC mode light = runST $ do
               advance pc = do
                 nlen' <-
                   addThread
+                    nlistB
+                    nlistC
+                    clistB
+                    clistC
                     nlist
                     ngen
                     nlen
@@ -258,10 +271,10 @@ runVMCounted prog input startB startC mode light = runST $ do
             bs <- VU.toList <$> VU.freeze bestB
             cs <- VU.toList <$> VU.freeze bestC
             pure (Just (VMResult bs cs steps), steps)
-      loop clist nlist !gen !bp !cpCount !prevCp !clistLen !matched !steps
+      loop clist clistB clistC nlist nlistB nlistC !gen !bp !cpCount !prevCp !clistLen !matched !steps
         | gen > 1000000000000 = do
             MVU.set seen 0
-            loop clist nlist 1 bp cpCount prevCp clistLen matched steps
+            loop clist clistB clistC nlist nlistB nlistC 1 bp cpCount prevCp clistLen matched steps
         | clistLen == 0 && not matched, Prefiltered fbs pfs <- mode =
             case findCandidate fbs pfs input bp of
               Nothing -> finish False steps
@@ -269,7 +282,11 @@ runVMCounted prog input startB startC mode light = runST $ do
                 | cand > bp ->
                     loop
                       clist
+                      clistB
+                      clistC
                       nlist
+                      nlistB
+                      nlistC
                       gen
                       cand
                       (cpCount + countCps input bp cand)
@@ -298,6 +315,10 @@ runVMCounted prog input startB startC mode light = runST $ do
               if not matched && injectHere
                 then
                   addThread
+                    clistB
+                    clistC
+                    clistB
+                    clistC
                     clist
                     gen
                     clistLen
@@ -312,8 +333,12 @@ runVMCounted prog input startB startC mode light = runST $ do
             (nlistLen, matchedNow, steps') <-
               process
                 clist
+                clistB
+                clistC
                 clistLen1
                 nlist
+                nlistB
+                nlistC
                 (gen + 1)
                 bp
                 cpCount
@@ -331,7 +356,11 @@ runVMCounted prog input startB startC mode light = runST $ do
                   else
                     loop
                       nlist
+                      nlistB
+                      nlistC
                       clist
+                      clistB
+                      clistC
                       (gen + 1)
                       (bp + nextLen)
                       (cpCount + 1)
@@ -354,7 +383,7 @@ runVMCounted prog input startB startC mode light = runST $ do
       startPrev = case decodePrev input startB of
         Just c -> fromIntegral c
         Nothing -> -1
-  loop clist0 nlist0 1 startB startC startPrev 0 False 0
+  loop clist0 capsB0 capsC0 nlist0 capsB1 capsC1 1 startB startC startPrev 0 False 0
 
 evalAssert ::
   AssertKind -> Int -> Int -> Int -> Bool -> Bool -> Bool
