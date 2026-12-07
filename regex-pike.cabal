@@ -66,6 +66,7 @@ test-suite regex-pike-test
     Regressions.R006_EmptyIterationCaptures
     Regressions.R007_LoopSplitPlacement
     Regressions.R008_MatchTextReencode
+    Regressions.R009_FirstBytesStarBody
   hs-source-dirs:  test
   build-depends:
     base,
