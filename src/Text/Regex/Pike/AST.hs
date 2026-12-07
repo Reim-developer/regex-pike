@@ -280,9 +280,12 @@ firstByteSet (AConcat es) = go es
 firstByteSet (AAlt es) = do
   bss <- traverse firstByteSet es
   Just (foldl unionBytes [] bss)
-firstByteSet (ARepeat e n _ _ _)
-  | n >= 1 = firstByteSet e
-  | otherwise = Just []
+firstByteSet (ARepeat e _ _ _ _) =
+  -- A match through a repetition may begin with the body's
+  -- first byte at any minimum count; when the minimum is 0
+  -- the repetition is nullable and the enclosing concat
+  -- unions in what follows.
+  firstByteSet e
 firstByteSet (AClass expr _ uni) =
   case classRangesApprox expr uni of
     Just rs -> Just (firstBytesOfRanges rs)
