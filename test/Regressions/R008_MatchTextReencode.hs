@@ -30,14 +30,14 @@ tests =
         case compile "[A-Za-z]+" of
           Left e -> error (show e)
           Right re -> do
-            let txt = T.concat (replicate 20000 "hello world ")
+            let txt = T.concat (replicate 100000 "hello world ")
             start <- getCurrentTime
             let total = sum [T.length (matchText m) | m <- findAll re txt]
             end <- total `seq` getCurrentTime
-            assertEqual "" (20000 * 10) total
+            assertEqual "" (100000 * 10) total
             assertBool
               ("elapsed " ++ show (diffUTCTime end start))
-              (diffUTCTime end start < 2)
+              (diffUTCTime end start < 3)
     , testCase "groupText slices from carried bytes" $ do
         case compile "(\\w+)@(\\w+)" of
           Left e -> error (show e)
