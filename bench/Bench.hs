@@ -7,12 +7,15 @@
 -- 2 dates and 2 emails per block) is split into 5 line-aligned
 -- chunks; each chunk's find-all is timed with a monotonic clock
 -- and fully forced, including capture spans; times are summed.
--- MB/s is corpus bytes over total time. Match counts and capture
+-- MB/s is corpus bytes over total time. Each workload runs once
+-- untimed (warmup, forcing the corpus) and then three times;
+-- the best (minimum) total time is reported, for both engines.
+-- Match counts and capture
 -- checksums are cross-checked between engines (the corpus is
 -- ASCII, so byte and code-point offsets coincide). The anchored
 -- workload runs a full-line match with captures on every line.
--- Adversarial patterns report wall-clock time and the VM
--- thread-step count, which is machine-independent.
+-- Adversarial patterns report wall-clock time (best of five)
+-- and the VM thread-step count, which is machine-independent.
 module Main (main) where
 
 import Control.DeepSeq (force)
@@ -72,6 +75,24 @@ timeIt action = do
   end <- getCurrentTime
   pure (n, realToFrac (diffUTCTime end start))
 
+-- | Run a computation once untimed, then three times timed;
+-- return the result and the best (minimum) time. The
+-- computation takes the run index so each run is a fresh
+-- evaluation: a shared pure thunk would be memoized after
+-- the warmup and time as zero.
+bestOf3 :: (Int -> Int) -> IO (Int, Double)
+bestOf3 compute = do
+  _ <- evaluate (force (compute 0))
+  rs <- mapM (\i -> timeIt (pure (compute i))) [1 .. 3 :: Int]
+  pure (fst (head rs), minimum (map snd rs))
+
+-- | Rotate a list by the run index; used to keep timed
+-- computations index-dependent.
+rotate :: Int -> [a] -> [a]
+rotate i xs = drop k xs ++ take k xs
+  where
+    k = if null xs then 0 else i `mod` length xs
+
 -- | Checksum over matches: sum of all group lengths (group 0
 -- is the whole match), forcing capture materialization.
 pikeChecksum :: [P.Match] -> Int
@@ -86,44 +107,38 @@ benchPike :: T.Text -> IO (Int, Int, Double)
 benchPike pat = case P.compile pat of
   Left e -> error (T.unpack (P.errorMessage e))
   Right re -> do
-    results <-
-      mapM
-        ( \c ->
-            timeIt
-              ( pure
-                  ( let ms = P.findAll re c
-                     in length ms * 1000003 + pikeChecksum ms
-                  )
-              )
-        )
-        chunks
-    let counts = [n `div` 1000003 | (n, _) <- results]
-        checks = [n `mod` 1000003 | (n, _) <- results]
-    pure (sum counts, sum checks, sum (map snd results))
+    (n, t) <- bestOf3 (pikeWorkload re)
+    pure (n `div` 1000003, n `mod` 1000003, t)
+
+{-# NOINLINE pikeWorkload #-}
+pikeWorkload :: P.Regex -> Int -> Int
+pikeWorkload re i =
+  sum
+    [ let ms = P.findAll re c
+       in length ms * 1000003 + pikeChecksum ms
+    | c <- rotate i chunks
+    ]
 
 benchTdfa :: String -> IO (Int, Int, Double)
 benchTdfa pat = do
   let re = makeRegex pat :: Regex
-  results <-
-    mapM
-      ( \c ->
-          timeIt
-            ( pure
-                ( let ms = matchAllText re c
-                   in length ms * 1000003
-                        + sum
-                          [ l
-                          | m <- ms
-                          , (_, (o, l)) <- elems m
-                          , o >= 0
-                          ]
-                )
-            )
-      )
-      chunks
-  let counts = [n `div` 1000003 | (n, _) <- results]
-      checks = [n `mod` 1000003 | (n, _) <- results]
-  pure (sum counts, sum checks, sum (map snd results))
+  (n, t) <- bestOf3 (tdfaWorkload re)
+  pure (n `div` 1000003, n `mod` 1000003, t)
+
+{-# NOINLINE tdfaWorkload #-}
+tdfaWorkload :: Regex -> Int -> Int
+tdfaWorkload re i =
+  sum
+    [ let ms = matchAllText re c
+       in length ms * 1000003
+            + sum
+              [ l
+              | m <- ms
+              , (_, (o, l)) <- elems m
+              , o >= 0
+              ]
+    | c <- rotate i chunks
+    ]
 
 mbps :: Double -> Double
 mbps secs =
@@ -153,29 +168,9 @@ anchoredWorkload = do
       tdfaPat = "^([0-9]{4})-([0-9]{2})-([0-9]{2}) .*" :: String
   (pc, pt) <- case P.compile pikePat of
     Left e -> error (T.unpack (P.errorMessage e))
-    Right re ->
-      timeIt
-        ( pure
-            ( sum
-                [ maybe 0 (const 1) (P.fullMatch re l)
-                    + maybe 0 (pikeChecksum . (: [])) (P.fullMatch re l)
-                | l <- ls
-                ]
-            )
-        )
+    Right re -> bestOf3 (anchoredPike re ls)
   let tre = makeRegex tdfaPat :: Regex
-  (tc, tt) <-
-    timeIt
-      ( pure
-          ( sum
-              [ case matchOnceText tre l of
-                  Nothing -> 0
-                  Just (_, m, _) ->
-                    1 + sum [l | (_, (o, l)) <- elems m, o >= 0]
-              | l <- ls
-              ]
-          )
-      )
+  (tc, tt) <- bestOf3 (anchoredTdfa tre ls)
   printf
     "%-28s regex-pike %8.2f MB/s (checksum %d)   regex-tdfa %8.2f MB/s (checksum %d)%s\n"
     ("anchored captures" :: String)
@@ -185,11 +180,40 @@ anchoredWorkload = do
     tc
     (if pc == tc then "" else "  <-- MISMATCH" :: String)
 
+{-# NOINLINE anchoredPike #-}
+anchoredPike :: P.Regex -> [T.Text] -> Int -> Int
+anchoredPike re ls i =
+  sum
+    [ maybe 0 (const 1) (P.fullMatch re l)
+        + maybe 0 (pikeChecksum . (: [])) (P.fullMatch re l)
+    | l <- rotate i ls
+    ]
+
+{-# NOINLINE anchoredTdfa #-}
+anchoredTdfa :: Regex -> [T.Text] -> Int -> Int
+anchoredTdfa tre ls i =
+  sum
+    [ case matchOnceText tre l of
+        Nothing -> 0
+        Just (_, m, _) ->
+          1 + sum [len | (_, (o, len)) <- elems m, o >= 0]
+    | l <- rotate i ls
+    ]
+
+{-# NOINLINE adversarialOnce #-}
+adversarialOnce :: P.Regex -> T.Text -> Int -> Int
+adversarialOnce re txt i =
+  if P.isMatch re (T.drop (i `div` 1000000) txt) then 1 else 0
+
 adversarial :: T.Text -> T.Text -> IO ()
 adversarial pat txt = case P.compile pat of
   Left e -> error (T.unpack (P.errorMessage e))
   Right re -> do
-    (_, t) <- timeIt (pure (if P.isMatch re txt then 1 else 0))
+    ts <-
+      mapM
+        (\i -> snd <$> timeIt (pure (adversarialOnce re txt i)))
+        [1 .. 5 :: Int]
+    let t = minimum ts
     let (steps, m) = case compileProgram P.defaultOptions pat of
           Left _ -> (-1, 0)
           Right prog ->
