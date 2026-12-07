@@ -1,0 +1,51 @@
+name: CI
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+
+jobs:
+  build:
+    name: GHC ${{ matrix.ghc }}
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        ghc: ["9.8.4", "9.10.3", "9.12.2"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: haskell-actions/setup@v2
+        with:
+          ghc-version: ${{ matrix.ghc }}
+          cabal-version: "3.16"
+      - name: Build
+        run: |
+          cabal update
+          cabal build all --ghc-options=-Werror
+      - name: Test
+        run: cabal test --ghc-options=-Werror --test-show-details=direct
+      - name: Examples
+        run: |
+          for ex in basic captures findall replace unicode flags errors; do
+            cabal run "example-$ex"
+          done
+      - name: Package check
+        run: |
+          cabal check
+          cabal sdist
+  doctest:
+    name: Doctests
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: haskell-actions/setup@v2
+        with:
+          ghc-version: "9.10.3"
+          cabal-version: "3.16"
+      - name: Run doctests
+        run: |
+          cabal update
+          cabal build lib:regex-pike
+          cabal install doctest
+          cabal exec -- doctest -XOverloadedStrings -XBangPatterns -isrc src/Text/Regex/Pike.hs
