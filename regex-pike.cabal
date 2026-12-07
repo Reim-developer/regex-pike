@@ -73,6 +73,7 @@ test-suite regex-pike-test
     Regressions.R007_LoopSplitPlacement
     Regressions.R008_MatchTextReencode
     Regressions.R009_FirstBytesStarBody
+    Regressions.R010_ClassResolutionCache
   hs-source-dirs:  test
   build-depends:
     base,
