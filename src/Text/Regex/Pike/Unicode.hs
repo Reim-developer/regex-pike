@@ -264,17 +264,34 @@ orbitMap =
     )
 
 -- | Close a range set under simple case folding: every member's
--- fold orbit is included.
+-- fold orbit is included. Membership is tested by binary search
+-- over the merged ranges.
 foldClose :: Ranges -> Ranges
 foldClose rs =
   mergeRanges
     ( rs
         ++ [ (c, c)
            | orbit <- Map.elems orbitMap
-           , any (memberRanges rs) orbit
+           , any member orbit
            , c <- orbit
            ]
     )
+  where
+    merged = mergeRanges rs
+    starts = VU.fromList (map fst merged)
+    ends = VU.fromList (map snd merged)
+    member cp = search 0 (VU.length starts - 1)
+      where
+        search lo hi
+          | lo > hi = False
+          | otherwise =
+              let mid = (lo + hi) `div` 2
+               in if cp < VU.unsafeIndex starts mid
+                    then search lo (mid - 1)
+                    else
+                      if cp > VU.unsafeIndex ends mid
+                        then search (mid + 1) hi
+                        else True
 
 -- | Close a range set under ASCII case folding only.
 foldCloseAscii :: Ranges -> Ranges

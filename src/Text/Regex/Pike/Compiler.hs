@@ -43,6 +43,7 @@ data CState = CState
   , cClasses :: ![Class]
   , cClassMap :: !(Map.Map Ranges Int)
   , cAliases :: !(Map.Map Label Label)
+  , cClassCache :: !(Map.Map (ClassExpr, Bool, Bool) Ranges)
   }
 
 type C a = ExceptT Error (State CState) a
@@ -85,6 +86,7 @@ compileAst cap longest groups names patLen ast
         , cClasses = []
         , cClassMap = Map.empty
         , cAliases = Map.empty
+        , cClassCache = Map.empty
         }
     build = do
       matchLabel <- emitLabeled EMatch
@@ -256,8 +258,21 @@ desugarRepeat e n mx greed =
 
 -- | Resolve a class expression to ranges. Case folding closes
 -- leaf range sets before set operations and negation apply.
+-- Results are cached: counted-repetition desugaring compiles
+-- the same class expression many times.
 resolveClass :: ClassExpr -> Bool -> Bool -> C Ranges
-resolveClass expr ci uni = go expr
+resolveClass expr ci uni = do
+  st <- get
+  case Map.lookup (expr, ci, uni) (cClassCache st) of
+    Just rs -> pure rs
+    Nothing -> do
+      rs <- resolveClassUncached expr ci uni
+      modify'
+        (\s -> s {cClassCache = Map.insert (expr, ci, uni) rs (cClassCache s)})
+      pure rs
+
+resolveClassUncached :: ClassExpr -> Bool -> Bool -> C Ranges
+resolveClassUncached expr ci uni = go expr
   where
     go :: ClassExpr -> C Ranges
     fold rs

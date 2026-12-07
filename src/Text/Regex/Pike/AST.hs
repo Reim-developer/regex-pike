@@ -86,7 +86,7 @@ data ClassExpr
   | CENeg !ClassExpr
   | CEProperty !T.Text
   | CEPosix !T.Text !Bool
-  deriving (Eq, Show)
+  deriving (Eq, Ord, Show)
 
 data Ast
   = AEmpty
