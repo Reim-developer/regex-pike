@@ -298,7 +298,7 @@ foldCloseAscii :: Ranges -> Ranges
 foldCloseAscii rs =
   mergeRanges
     ( rs
-        ++ [ (c, c)
+        ++ [ (c', c')
            | (lo, hi) <- intersectRanges rs [(0, 127)]
            , c <- [lo .. hi]
            , isAscii (toEnum (fromIntegral c))

@@ -28,9 +28,10 @@ import Data.Word (Word32, Word8)
 import Text.Regex.Pike.Error (Span (..))
 import Text.Regex.Pike.Unicode
   ( Ranges
+  , foldClose
+  , foldCloseAscii
   , foldOrbit
   , intersectRanges
-  , perlRanges
   )
 import Text.Regex.Pike.Utf8 (encodeCp)
 
@@ -350,9 +351,16 @@ firstByteSet (ARepeat e _ _ _ _) =
   -- the repetition is nullable and the enclosing concat
   -- unions in what follows.
   firstByteSet e
-firstByteSet (AClass expr _ uni) =
+firstByteSet (AClass expr ci uni) =
   case classRangesApprox expr uni of
-    Just rs -> Just (firstBytesOfRanges rs)
+    Just rs ->
+      Just
+        ( firstBytesOfRanges
+            ( if ci
+                then if uni then foldClose rs else foldCloseAscii rs
+                else rs
+            )
+        )
     Nothing -> Nothing
 firstByteSet (AAny _ _) = Nothing
 
@@ -395,7 +403,3 @@ classRangesApprox (CERanges rs) _ = Just rs
 classRangesApprox (CEUnion es) uni =
   concat <$> traverse (\e -> classRangesApprox e uni) es
 classRangesApprox _ _ = Nothing
-
--- | Perl class ranges, re-exported for the parser.
-perlClassRanges :: Char -> Bool -> Ranges
-perlClassRanges = perlRanges
