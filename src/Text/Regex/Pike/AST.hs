@@ -11,6 +11,7 @@ module Text.Regex.Pike.AST
   , AssertKind (..)
   , ClassExpr (..)
   , Ast (..)
+  , normalizeRepetitions
   , astSize
   , largestRepeatSpan
   , nullable
@@ -104,6 +105,69 @@ data Ast
   | ACapture !Int !(Maybe T.Text) !Ast
   | AAssert !AssertKind
   deriving (Eq, Show)
+
+-- | Normalize repetitions and report the capture-group indices
+-- that remain live.
+--
+-- A repetition with minimum and maximum zero matches only the
+-- empty string, so its subexpression is dropped entirely:
+-- capture groups inside it never participate and do not extend
+-- the reported group count. A repetition whose subexpression
+-- can match only the empty string is clamped to at most one
+-- iteration, since further iterations at the same position
+-- cannot change the outcome. A repetition of exactly one is
+-- replaced by its subexpression.
+normalizeRepetitions :: Ast -> (Ast, [Int])
+normalizeRepetitions = go
+  where
+    go AEmpty = (AEmpty, [])
+    go (ALit c ci uni) = (ALit c ci uni, [])
+    go (AAny da crlf) = (AAny da crlf, [])
+    go (AClass ce ci uni) = (AClass ce ci uni, [])
+    go (AAssert k) = (AAssert k, [])
+    go (ACapture i name e) =
+      let (e', live) = go e
+       in (ACapture i name e', i : live)
+    go (AConcat es) =
+      let (es', lives) = unzip (map go es)
+       in (AConcat es', concat lives)
+    go (AAlt es) =
+      let (es', lives) = unzip (map go es)
+       in (AAlt es', concat lives)
+    go (ARepeat e n mx g sp) =
+      let (e', live) = go e
+          (n', mx')
+            | maximumLen e' == Just 0 =
+                (min n 1, Just (maybe 1 (min 1) mx))
+            | otherwise = (n, mx)
+       in if n' == 0 && mx' == Just 0
+            then (AEmpty, [])
+            else
+              if n' == 1 && mx' == Just 1
+                then (e', live)
+                else (ARepeat e' n' mx' g sp, live)
+
+-- | Maximum matched length in code points, when bounded.
+-- 'Nothing' means unbounded or unknown; only an exact
+-- @'Just' 0@ result is used, for the repetition clamp above.
+maximumLen :: Ast -> Maybe Int
+maximumLen AEmpty = Just 0
+maximumLen (ALit _ _ _) = Just 1
+maximumLen (AAny _ _) = Just 1
+maximumLen (AClass _ _ _) = Just 1
+maximumLen (AAssert _) = Just 0
+maximumLen (ACapture _ _ e) = maximumLen e
+maximumLen (AConcat es) = sum <$> traverse maximumLen es
+maximumLen (AAlt es) =
+  case traverse maximumLen es of
+    Just [] -> Just 0
+    Just ns -> Just (maximum ns)
+    Nothing -> Nothing
+maximumLen (ARepeat e _ mx _ _) =
+  case maximumLen e of
+    Just 0 -> Just 0
+    Just m -> (* m) <$> mx
+    Nothing -> Nothing
 
 -- | Estimated instruction count, saturated at @cap + 1@.
 astSize :: Int -> Ast -> Int

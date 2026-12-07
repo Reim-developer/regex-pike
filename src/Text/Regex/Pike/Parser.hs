@@ -74,13 +74,23 @@ instance Alternative P where
 
 -- | Parse a pattern. Returns the AST, the number of capture
 -- groups, and group names in group order (excluding group 0).
+-- Capture groups inside a zero-maximum repetition are dropped
+-- by 'normalizeRepetitions': they keep their index (so later
+-- groups are not renumbered) but lose their name and do not
+-- extend the group count.
 parsePattern ::
   Flags -> BS.ByteString -> Either Error (Ast, Int, [Maybe T.Text])
 parsePattern flags input =
   case runP top (initialState flags input) of
     Left e -> Left e
     Right (ast, st) ->
-      Right (ast, psGroups st, reverse (psGroupNames st))
+      let (ast', live) = normalizeRepetitions ast
+          groupCount = maximum (0 : live)
+          names =
+            [ if i `elem` live then name else Nothing
+            | (i, name) <- zip [1 ..] (reverse (psGroupNames st))
+            ]
+       in Right (ast', groupCount, take groupCount names)
   where
     top = do
       ast <- parseAlt
