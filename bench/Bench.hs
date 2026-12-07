@@ -3,7 +3,7 @@
 -- | Benchmarks against regex-tdfa on named workloads, plus
 -- adversarial-pattern timings and VM step counts.
 --
--- Method: a deterministic 1.42 MB log-like corpus (11,000 blocks,
+-- Method: a deterministic 1.28 MB log-like corpus (11,000 blocks,
 -- 2 dates and 2 emails per block) is split into 5 line-aligned
 -- chunks; each chunk's find-all is timed with a monotonic clock
 -- and fully forced, including capture spans; times are summed.
@@ -32,10 +32,9 @@ import Text.Regex.TDFA.Text ()
 import qualified Text.Regex.Pike as P
 import Text.Regex.Pike.Internal
   ( SearchMode (..)
-  , VMResult (..)
   , compileProgram
   , programSize
-  , runVM
+  , runVMCounted
   )
 
 corpus :: T.Text
@@ -73,17 +72,14 @@ timeIt action = do
   end <- getCurrentTime
   pure (n, realToFrac (diffUTCTime end start))
 
--- | Checksum over matches: whole-match lengths plus group
--- lengths, forcing capture materialization.
+-- | Checksum over matches: sum of all group lengths (group 0
+-- is the whole match), forcing capture materialization.
 pikeChecksum :: [P.Match] -> Int
 pikeChecksum ms =
   sum
-    [ (P.spanEnd (P.matchSpan m) - P.spanStart (P.matchSpan m))
-        + sum
-          [ P.spanEnd s - P.spanStart s
-          | Just s <- V.toList (P.matchGroups m)
-          ]
+    [ P.spanEnd s - P.spanStart s
     | m <- ms
+    , Just s <- V.toList (P.matchGroups m)
     ]
 
 benchPike :: T.Text -> IO (Int, Int, Double)
@@ -194,15 +190,12 @@ adversarial pat txt = case P.compile pat of
   Left e -> error (T.unpack (P.errorMessage e))
   Right re -> do
     (_, t) <- timeIt (pure (if P.isMatch re txt then 1 else 0))
-    let steps = case compileProgram P.defaultOptions pat of
-          Left _ -> -1
+    let (steps, m) = case compileProgram P.defaultOptions pat of
+          Left _ -> (-1, 0)
           Right prog ->
-            case runVM prog (TE.encodeUtf8 txt) 0 0 Unanchored False of
-              Just res -> vmrSteps res
-              Nothing -> -1
-        m = case compileProgram P.defaultOptions pat of
-          Left _ -> 0
-          Right prog -> programSize prog
+            ( snd (runVMCounted prog (TE.encodeUtf8 txt) 0 0 Unanchored False)
+            , programSize prog
+            )
         n = T.length txt
         bound = 2 * (n + 1) * m
     printf
