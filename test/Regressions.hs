@@ -15,8 +15,9 @@ import qualified Regressions.R012_PlusEmptyIteration as R012
 import qualified Regressions.R013_ZeroRepeatGroups as R013
 import qualified Regressions.R014_StarEntrySplit as R014
 import qualified Regressions.R015_TemplateEmptyRef as R015
+import qualified Regressions.R016_AsciiFoldClose as R016
 regressionTests :: TestTree
 regressionTests =
   testGroup
     "regressions"
-    [R001.tests, R002.tests, R003.tests, R004.tests, R005.tests, R006.tests, R007.tests, R008.tests, R009.tests, R010.tests, R011.tests, R012.tests, R013.tests, R014.tests, R015.tests]
+    [R001.tests, R002.tests, R003.tests, R004.tests, R005.tests, R006.tests, R007.tests, R008.tests, R009.tests, R010.tests, R011.tests, R012.tests, R013.tests, R014.tests, R015.tests, R016.tests]
