@@ -59,6 +59,7 @@ test-suite regex-pike-test
     Gen
     Regressions
     Regressions.R001_ReversedProgramOrder
+    Regressions.R002_StarLoopBack
   hs-source-dirs:  test
   build-depends:
     base,
