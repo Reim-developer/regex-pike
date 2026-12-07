@@ -25,7 +25,7 @@ import qualified Data.Text.Encoding as TE
 import qualified Data.Vector as V
 import System.Environment (getArgs, lookupEnv)
 import System.Exit (exitFailure, exitSuccess)
-import System.IO (Handle, hClose, hFlush)
+import System.IO (Handle, hClose, hFlush, hPutStrLn, stderr)
 import System.Process
   ( CreateProcess (..)
   , StdStream (..)
@@ -99,6 +99,9 @@ runCases hin hout = go (0 :: Int) []
   where
     go _ acc [] = pure (reverse acc)
     go i acc (c : rest) = do
+      when (i `mod` 1000 == 0) $ do
+        hPutStrLn stderr ("case " ++ show i)
+        hFlush stderr
       divs <- runCase hin hout i c
       go (i + 1) (divs ++ acc) rest
 
