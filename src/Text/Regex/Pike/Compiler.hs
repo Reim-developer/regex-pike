@@ -215,6 +215,15 @@ compileNode (ARepeat e 0 Nothing greed _) next = do
   -- branch of a completed empty iteration keep its priority
   -- and captures.
   --
+  -- The entry split branches to the body directly only
+  -- when the body can match empty. When the body always
+  -- consumes input, the entry split branches to the loop
+  -- split instead: re-entering the body through the entry
+  -- split then finds the loop split already visited and
+  -- dies, instead of committing a body thread ahead of
+  -- the loop split's own body branch and stealing its
+  -- captures.
+  --
   -- Emission prepends, so the loop split must be emitted
   -- before the body for the body's fall-through to land on
   -- it. Its body target is a placeholder label aliased to
@@ -225,7 +234,9 @@ compileNode (ARepeat e 0 Nothing greed _) next = do
   emitAt loopLabel (ESplit x y)
   bodyEntry <- compileNode e loopLabel
   aliasLabel bodyLabel bodyEntry
-  emitLabeled (ESplit x y)
+  let entryTarget = if nullable e then bodyLabel else loopLabel
+      (ex, ey) = splitOrder greed entryTarget next
+  emitLabeled (ESplit ex ey)
 compileNode (ARepeat e 0 (Just 1) greed _) next = do
   bodyEntry <- compileNode e next
   let (x, y) = splitOrder greed bodyEntry next
