@@ -63,6 +63,7 @@ test-suite regex-pike-test
     Regressions.R003_PrefilterQuadratic
     Regressions.R004_FindAllEmptyAfterMatch
     Regressions.R005_WordBoundaryBraceQuantifier
+    Regressions.R006_EmptyIterationCaptures
   hs-source-dirs:  test
   build-depends:
     base,
