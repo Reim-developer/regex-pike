@@ -17,6 +17,7 @@ module Text.Regex.Pike.VM
   ( VMResult (..)
   , SearchMode (..)
   , runVM
+  , runVMCounted
   ) where
 
 import Control.Monad.ST (ST, runST)
@@ -59,7 +60,21 @@ data SearchMode
 -- (only the whole-match slots are tracked).
 runVM ::
   Program -> BS.ByteString -> Int -> Int -> SearchMode -> Bool -> Maybe VMResult
-runVM prog input startB startC mode light = runST $ do
+runVM prog input startB startC mode light =
+  fst (runVMCounted prog input startB startC mode light)
+
+-- | Like 'runVM', but also returns the number of thread steps
+-- executed, including when no match is found. The step count
+-- is the machine-independent quantity bounded by $2(n+1)m$.
+runVMCounted ::
+  Program ->
+  BS.ByteString ->
+  Int ->
+  Int ->
+  SearchMode ->
+  Bool ->
+  (Maybe VMResult, Int)
+runVMCounted prog input startB startC mode light = runST $ do
   let n = programSize prog
       slots = if light then 2 else progSlots prog
       insts = progInsts prog
@@ -238,11 +253,11 @@ runVM prog input startB startC mode light = runST $ do
                     nextNextNextCp
                 go (i + 1) nlen' matched (steps + 1)
       finish matched steps
-        | not matched = pure Nothing
+        | not matched = pure (Nothing, steps)
         | otherwise = do
             bs <- VU.toList <$> VU.freeze bestB
             cs <- VU.toList <$> VU.freeze bestC
-            pure (Just (VMResult bs cs steps))
+            pure (Just (VMResult bs cs steps), steps)
       loop clist nlist !gen !bp !cpCount !prevCp !clistLen !matched !steps
         | gen > 1000000000000 = do
             MVU.set seen 0

@@ -11,6 +11,7 @@ module Text.Regex.Pike.Internal
   , VMResult (..)
   , SearchMode (..)
   , runVM
+  , runVMCounted
   , compileProgram
   , programSize
   ) where
@@ -25,7 +26,7 @@ import Text.Regex.Pike.Compiler (compileAst)
 import Text.Regex.Pike.Error (Error)
 import Text.Regex.Pike.Parser (parsePattern)
 import Text.Regex.Pike.Program (Inst (..), Program (..), decodeInst, programSize)
-import Text.Regex.Pike.VM (SearchMode (..), VMResult (..), runVM)
+import Text.Regex.Pike.VM (SearchMode (..), VMResult (..), runVM, runVMCounted)
 
 -- | Compile a pattern directly to a program.
 compileProgram :: Options -> T.Text -> Either Error Program
