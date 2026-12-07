@@ -230,6 +230,30 @@ compileNode (ARepeat e 0 (Just 1) greed _) next = do
   bodyEntry <- compileNode e next
   let (x, y) = splitOrder greed bodyEntry next
   emitLabeled (ESplit x y)
+compileNode (ARepeat e 1 Nothing greed _) next = do
+  -- A plus is a single loop split: the body falls through to
+  -- it and it branches back to the body or onward. Compiling
+  -- @e{1,}@ as @e@ followed by a star would add an entry
+  -- split whose body branch reaches the loop split through a
+  -- completed empty iteration, letting that iteration's
+  -- captures override the previous iteration's. With one
+  -- split, the returning empty iteration finds the split
+  -- already visited and dies, preserving the captures of
+  -- the last consuming iteration.
+  loopLabel <- freshLabel
+  bodyLabel <- freshLabel
+  let (x, y) = splitOrder greed bodyLabel next
+  emitAt loopLabel (ESplit x y)
+  bodyEntry <- compileNode e loopLabel
+  aliasLabel bodyLabel bodyEntry
+  pure bodyEntry
+compileNode (ARepeat e n Nothing greed sp) next
+  | n >= 2 =
+      compileNode
+        ( AConcat
+            (replicate (n - 1) e ++ [ARepeat e 1 Nothing greed sp])
+        )
+        next
 compileNode (ARepeat e n mx greed _) next =
   compileNode (desugarRepeat e n mx greed) next
 
