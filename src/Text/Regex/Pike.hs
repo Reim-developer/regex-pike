@@ -180,6 +180,7 @@ data Match = Match
   , matchText :: !T.Text
   , matchGroupNames :: !(V.Vector (Maybe T.Text))
   , matchInput :: !T.Text
+  , matchInputBytes :: !BS.ByteString
   }
   deriving (Eq, Show)
 
@@ -195,7 +196,7 @@ groupCharSpan m i = matchCharGroups m V.!? i >>= id
 groupText :: Match -> Int -> Maybe T.Text
 groupText m i = do
   Span s e <- groupSpan m i
-  pure (sliceBytes (matchInput m) s e)
+  pure (sliceBytes (matchInputBytes m) s e)
 
 -- | Byte span of a named capture group: the first group with the
 -- name that participated in the match.
@@ -213,14 +214,17 @@ namedGroup m name =
 namedGroupText :: Match -> T.Text -> Maybe T.Text
 namedGroupText m name = do
   Span s e <- namedGroup m name
-  pure (sliceBytes (matchInput m) s e)
+  pure (sliceBytes (matchInputBytes m) s e)
 
-sliceBytes :: T.Text -> Int -> Int -> T.Text
-sliceBytes input s e =
-  TE.decodeUtf8 (BS.take (e - s) (BS.drop s (TE.encodeUtf8 input)))
+-- | Slice a byte span out of the UTF-8 encoding of the input.
+-- The encoding is computed once per search and carried in the
+-- 'Match'; slicing must not re-encode the input.
+sliceBytes :: BS.ByteString -> Int -> Int -> T.Text
+sliceBytes bytes s e =
+  TE.decodeUtf8 (BS.take (e - s) (BS.drop s bytes))
 
 toMatch :: Regex -> T.Text -> BS.ByteString -> VMResult -> Match
-toMatch re input _bytes res =
+toMatch re input bytes res =
   let slots = vmrByteCaps res
       cslots = vmrCharCaps res
       pairs xs = [(xs !! (2 * i), xs !! (2 * i + 1)) | i <- [0 .. length xs `div` 2 - 1]]
@@ -245,9 +249,10 @@ toMatch re input _bytes res =
         , matchCharSpan = cwhole
         , matchGroups = bspans
         , matchCharGroups = cspans
-        , matchText = sliceBytes input (spanStart whole) (spanEnd whole)
+        , matchText = sliceBytes bytes (spanStart whole) (spanEnd whole)
         , matchGroupNames = progGroupNames (reProgram re)
         , matchInput = input
+        , matchInputBytes = bytes
         }
 
 searchFrom ::
@@ -409,19 +414,18 @@ expandTemplate checked re parts m =
 replaceAllWith ::
   (Match -> Either Error T.Text) -> Regex -> T.Text -> Either Error T.Text
 replaceAllWith f re input = do
-  let bytes = TE.encodeUtf8 input
-      matches = findAll re input
-  pieces <- go 0 matches
+  pieces <- go 0 (findAll re input)
   pure (T.concat pieces)
   where
+    bytes = TE.encodeUtf8 input
     go lastEnd [] =
-      Right [TE.decodeUtf8 (BS.drop lastEnd (TE.encodeUtf8 input))]
+      Right [TE.decodeUtf8 (BS.drop lastEnd bytes)]
     go lastEnd (m : rest) = do
       replacement <- f m
       let Span s e = matchSpan m
           before =
             TE.decodeUtf8
-              (BS.take (s - lastEnd) (BS.drop lastEnd (TE.encodeUtf8 input)))
+              (BS.take (s - lastEnd) (BS.drop lastEnd bytes))
       rest' <- go e rest
       pure (before : replacement : rest')
 
