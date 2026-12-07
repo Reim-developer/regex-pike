@@ -75,6 +75,7 @@ test-suite regex-pike-test
     Regressions.R009_FirstBytesStarBody
     Regressions.R010_ClassResolutionCache
     Regressions.R011_CaptureBankMixing
+    Regressions.R012_PlusEmptyIteration
   hs-source-dirs:  test
   build-depends:
     base,

@@ -11,8 +11,9 @@ import qualified Regressions.R008_MatchTextReencode as R008
 import qualified Regressions.R009_FirstBytesStarBody as R009
 import qualified Regressions.R010_ClassResolutionCache as R010
 import qualified Regressions.R011_CaptureBankMixing as R011
+import qualified Regressions.R012_PlusEmptyIteration as R012
 regressionTests :: TestTree
 regressionTests =
   testGroup
     "regressions"
-    [R001.tests, R002.tests, R003.tests, R004.tests, R005.tests, R006.tests, R007.tests, R008.tests, R009.tests, R010.tests, R011.tests]
+    [R001.tests, R002.tests, R003.tests, R004.tests, R005.tests, R006.tests, R007.tests, R008.tests, R009.tests, R010.tests, R011.tests, R012.tests]
