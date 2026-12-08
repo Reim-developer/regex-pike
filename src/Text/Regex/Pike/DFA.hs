@@ -33,6 +33,7 @@ module Text.Regex.Pike.DFA
 import Control.Monad.ST (ST)
 import Control.Monad.State.Strict (State, get, modify', runState)
 import Data.Bits (shiftL, testBit, xor, (.|.))
+import qualified Data.IntMap.Strict as IntMap
 import Data.List (sort)
 #if !MIN_VERSION_base(4,20,0)
 import Data.List (foldl')
@@ -43,7 +44,7 @@ import qualified Data.Vector as V
 import qualified Data.Vector.Unboxed as VU
 import Data.Word (Word32)
 
-import Text.Regex.Pike.AST (AssertKind)
+import Text.Regex.Pike.AST (AssertKind (..))
 import Text.Regex.Pike.Prefilter (isCandidateAt)
 import Text.Regex.Pike.Program
 import Text.Regex.Pike.Stream
@@ -75,16 +76,17 @@ data DFAEnv = DFAEnv
   , envPreds :: !(V.Vector [(Int, Maybe AssertKind)])
   , envConsumingByTarget :: !(Map.Map Int [Int])
   , envLive :: !IntSet.IntSet
+  , envBitMask :: !Int
   , envFwdStates :: !(Map.Map (Int, Int) [(([Int], Bool), StateId)])
   , envFwdCount :: !Int
-  , envFwdById :: !(Map.Map StateId ([Int], Bool, Bool))
-  , envFwdCache :: !(Map.Map (StateId, Int, Int) StateId)
-  , envFwdStart :: !(Map.Map Int StateId)
+  , envFwdById :: !(IntMap.IntMap ([Int], Bool, Bool))
+  , envFwdCache :: !(IntMap.IntMap StateId)
+  , envFwdStart :: !(IntMap.IntMap StateId)
   , envRevStates :: !(Map.Map (Int, Int) [(IntSet.IntSet, StateId)])
   , envRevCount :: !Int
-  , envRevById :: !(Map.Map StateId IntSet.IntSet)
-  , envRevCache :: !(Map.Map (StateId, Int, Int) StateId)
-  , envRevStart :: !(Map.Map Int StateId)
+  , envRevById :: !(IntMap.IntMap IntSet.IntSet)
+  , envRevCache :: !(IntMap.IntMap StateId)
+  , envRevStart :: !(IntMap.IntMap StateId)
   , envWork :: !Int
   }
 
@@ -110,16 +112,17 @@ mkDFAEnv prog =
     , envPreds = preds
     , envConsumingByTarget = consumingByTarget prog
     , envLive = livePcs prog preds (consumingByTarget prog)
+    , envBitMask = observableBits prog
     , envFwdStates = Map.empty
     , envFwdCount = 0
-    , envFwdById = Map.empty
-    , envFwdCache = Map.empty
-    , envFwdStart = Map.empty
+    , envFwdById = IntMap.empty
+    , envFwdCache = IntMap.empty
+    , envFwdStart = IntMap.empty
     , envRevStates = Map.empty
     , envRevCount = 0
-    , envRevById = Map.empty
-    , envRevCache = Map.empty
-    , envRevStart = Map.empty
+    , envRevById = IntMap.empty
+    , envRevCache = IntMap.empty
+    , envRevStart = IntMap.empty
     , envWork = 0
     }
   where
@@ -257,28 +260,78 @@ isConsuming prog pc = case decodeInst (VU.unsafeIndex (progInsts prog) pc) of
 -- 12 word boundary (UAX #29), 13 sentence boundary,
 -- 14 candidate start, 15 canonical boundary, 16 unit
 -- boundary.
-ctxBitsAt :: Stream -> (Int -> Bool) -> Int -> Int
-ctxBitsAt st candidate pos =
-  bit 0 (wordU prevCp)
-    .|. bit 1 (wordA prevCp)
-    .|. bit 2 (wordU nextCp)
-    .|. bit 3 (wordA nextCp)
-    .|. bit 4 (prevCp == 10)
-    .|. bit 5 (prevCp == 13)
-    .|. bit 6 (nextCp == 10)
-    .|. bit 7 (nextCp == 13)
-    .|. bit 8 (pos == 0)
-    .|. bit 9 (pos >= stLen st)
-    .|. bit 10 (isOrigBoundary st pos)
-    .|. bit 11 (isGraphemeBoundary st pos)
-    .|. bit 12 (isWordBoundaryUax st pos)
-    .|. bit 13 (isSentenceBoundary st pos)
-    .|. bit 14 (candidate pos)
-    .|. bit 15 (isCanonicalBoundary st pos)
-    .|. bit 16 (isUnitBoundary st pos)
+--
+-- Only bits some assertion in the program can observe are
+-- computed; the rest stay zero. Word status in particular
+-- costs a range search per neighbour, and most programs
+-- contain no word assertion. Bit 14 is always observable:
+-- start injection depends on it.
+observableBits :: Program -> Int
+observableBits prog =
+  foldl' (.|.) (1 `shiftL` 14) (map assertBits kinds)
   where
-    bit i True = 1 `shiftL` i
-    bit _ False = 0
+    kinds =
+      [ k
+      | pc <- [0 .. programSize prog - 1]
+      , k <- case decodeInst (VU.unsafeIndex (progInsts prog) pc) of
+          IAssert k -> [k]
+          IDispatch idx ->
+            [ g
+            | (_, Just g, _) <-
+                V.toList (dspEntries (V.unsafeIndex (progDispatches prog) idx))
+            ]
+          _ -> []
+      ]
+    assertBits k = case k of
+      AStartText -> bit 8
+      AEndText -> bit 9
+      AStartLine _ -> bits [4, 5, 6, 8]
+      AEndLine _ -> bits [5, 6, 7, 9]
+      AWordBoundary uni -> wordBits uni
+      ANotWordBoundary uni -> wordBits uni
+      AWordStart uni -> wordBits uni
+      AWordEnd uni -> wordBits uni
+      AWordStartHalf uni -> wordBits uni
+      AWordEndHalf uni -> wordBits uni
+      AOrigBoundary -> bit 10
+      ANotOrigBoundary -> bit 10
+      ACanonicalBoundary -> bit 15
+      ANotCanonicalBoundary -> bit 15
+      AUnitBoundary -> bit 16
+      ANotUnitBoundary -> bit 16
+      AGraphemeBoundary -> bit 11
+      ANotGraphemeBoundary -> bit 11
+      AWordBoundaryUax -> bit 12
+      ANotWordBoundaryUax -> bit 12
+      ASentenceBoundary -> bit 13
+      ANotSentenceBoundary -> bit 13
+    wordBits uni = if uni then bits [0, 2] else bits [1, 3]
+    bit i = 1 `shiftL` i
+    bits = foldl' (.|.) 0 . map bit
+
+ctxBitsAt :: Int -> Stream -> (Int -> Bool) -> Int -> Int
+ctxBitsAt mask st candidate pos =
+  bitIf 0 (wordU prevCp)
+    .|. bitIf 1 (wordA prevCp)
+    .|. bitIf 2 (wordU nextCp)
+    .|. bitIf 3 (wordA nextCp)
+    .|. bitIf 4 (prevCp == 10)
+    .|. bitIf 5 (prevCp == 13)
+    .|. bitIf 6 (nextCp == 10)
+    .|. bitIf 7 (nextCp == 13)
+    .|. bitIf 8 (pos == 0)
+    .|. bitIf 9 (pos >= stLen st)
+    .|. bitIf 10 (isOrigBoundary st pos)
+    .|. bitIf 11 (isGraphemeBoundary st pos)
+    .|. bitIf 12 (isWordBoundaryUax st pos)
+    .|. bitIf 13 (isSentenceBoundary st pos)
+    .|. bitIf 14 (candidate pos)
+    .|. bitIf 15 (isCanonicalBoundary st pos)
+    .|. bitIf 16 (isUnitBoundary st pos)
+  where
+    bitIf i v
+      | testBit mask i && v = 1 `shiftL` i
+      | otherwise = 0
     prevCp = streamCpInt st (pos - 1)
     nextCp = streamCpInt st pos
     wordU (-1) = False
@@ -352,13 +405,21 @@ closureFwd prog ctx seen0 raw = go raw seen0 []
                   | evalAssert k ctx -> go (pc + 1 : stack) seen' acc
                   | otherwise -> go stack seen' acc
 
+-- Transition cache key: state, alphabet class, and context
+-- bits packed into one Int for IntMap lookup. Context bits
+-- occupy 17 bits; the class count bounds the middle field.
+transitionKey :: DFAEnv -> StateId -> Int -> Int -> Int
+transitionKey env (StateId sid) classIdx bits =
+  (sid * VU.length (envReps env) + classIdx) * 131072 + bits
+
 fwdTransition :: StateId -> Int -> Int -> State DFAEnv (Maybe StateId)
 fwdTransition sid classIdx bits = do
   env <- get
-  case Map.lookup (sid, classIdx, bits) (envFwdCache env) of
+  let key = transitionKey env sid classIdx bits
+  case IntMap.lookup key (envFwdCache env) of
     Just target -> pure (Just target)
     Nothing
-      | Map.size (envFwdCache env) >= maxTransitions -> pure Nothing
+      | IntMap.size (envFwdCache env) >= maxTransitions -> pure Nothing
       | envWork env >= maxWork -> pure Nothing
       | otherwise -> do
           (pcs, matched, _) <- fwdStateById sid
@@ -376,7 +437,7 @@ fwdTransition sid classIdx bits = do
                 ( \e ->
                     e
                       { envFwdCache =
-                          Map.insert (sid, classIdx, bits) tid (envFwdCache e)
+                          IntMap.insert key tid (envFwdCache e)
                       }
                 )
               pure (Just tid)
@@ -423,15 +484,19 @@ fwdStateId state@(pcs, matched) = do
                   { envFwdStates =
                       Map.insertWith (++) (fwdKey state) [(state, i)] (envFwdStates e)
                   , envFwdCount = envFwdCount e + 1
-                  , envFwdById = Map.insert i (pcs, matched, canExtend) (envFwdById e)
+                  , envFwdById =
+                      IntMap.insert
+                        (envFwdCount env)
+                        (pcs, matched, canExtend)
+                        (envFwdById e)
                   }
             )
           pure (Just i)
 
 fwdStateById :: StateId -> State DFAEnv ([Int], Bool, Bool)
-fwdStateById i = do
+fwdStateById (StateId i) = do
   env <- get
-  pure (Map.findWithDefault ([], False, False) i (envFwdById env))
+  pure (IntMap.findWithDefault ([], False, False) i (envFwdById env))
 
 computeFwd :: Program -> DFAEnv -> FwdState -> Int -> Int -> FwdState
 computeFwd prog env (pcs, matchedEver) classIdx bits =
@@ -461,11 +526,11 @@ fwdRun st startPos mode = do
   env <- get
   let prog = envProg env
       candidate = candidateOf prog mode st
-      bits0 = ctxBitsAt st candidate startPos
+      bits0 = ctxBitsAt (envBitMask env) st candidate startPos
   -- The initial closure depends only on the context bits;
   -- caching its state id keeps repeated searches (findAll)
   -- from re-walking the program's epsilon graph per match.
-  startId <- case Map.lookup bits0 (envFwdStart env) of
+  startId <- case IntMap.lookup bits0 (envFwdStart env) of
     Just cached -> pure (Just cached)
     Nothing -> do
       let ctx0 = ctxFromBits bits0
@@ -475,7 +540,7 @@ fwdRun st startPos mode = do
       mid <- fwdStateId fresh
       case mid of
         Just i ->
-          modify' (\e -> e {envFwdStart = Map.insert bits0 i (envFwdStart e)})
+          modify' (\e -> e {envFwdStart = IntMap.insert bits0 i (envFwdStart e)})
         Nothing -> pure ()
       pure mid
   case startId of
@@ -495,7 +560,7 @@ fwdRun st startPos mode = do
           let prog = envProg env
               candidate = candidateOf prog mode st
               classIdx = classOf env (streamCpOrZero pos)
-              bits = ctxBitsAt st candidate (pos + 1)
+              bits = ctxBitsAt (envBitMask env) st candidate (pos + 1)
           target <- fwdTransition sid classIdx bits
           case target of
             Nothing -> pure Nothing
@@ -534,10 +599,11 @@ reverseClosure _ preds ctx set0 = go (IntSet.toList set0) set0
 revTransition :: StateId -> Int -> Int -> State DFAEnv (Maybe StateId)
 revTransition sid classIdx bits = do
   env <- get
-  case Map.lookup (sid, classIdx, bits) (envRevCache env) of
+  let key = transitionKey env sid classIdx bits
+  case IntMap.lookup key (envRevCache env) of
     Just target -> pure (Just target)
     Nothing
-      | Map.size (envRevCache env) >= maxTransitions -> pure Nothing
+      | IntMap.size (envRevCache env) >= maxTransitions -> pure Nothing
       | envWork env >= maxWork -> pure Nothing
       | otherwise -> do
           state <- revStateById sid
@@ -557,7 +623,7 @@ revTransition sid classIdx bits = do
                 ( \e ->
                     e
                       { envRevCache =
-                          Map.insert (sid, classIdx, bits) tid (envRevCache e)
+                          IntMap.insert key tid (envRevCache e)
                       }
                 )
               pure (Just tid)
@@ -577,15 +643,16 @@ revStateId state = do
                   { envRevStates =
                       Map.insertWith (++) (revKey state) [(state, i)] (envRevStates e)
                   , envRevCount = envRevCount e + 1
-                  , envRevById = Map.insert i state (envRevById e)
+                  , envRevById =
+                      IntMap.insert (envRevCount env) state (envRevById e)
                   }
             )
           pure (Just i)
 
 revStateById :: StateId -> State DFAEnv IntSet.IntSet
-revStateById i = do
+revStateById (StateId i) = do
   env <- get
-  pure (Map.findWithDefault IntSet.empty i (envRevById env))
+  pure (IntMap.findWithDefault IntSet.empty i (envRevById env))
 
 -- Pcs from which the match pc is reachable through epsilon
 -- or consuming steps. Once a forward run has matched, it
@@ -657,11 +724,11 @@ revRun st startPos end mode = do
   env <- get
   let prog = envProg env
       candidate = candidateOf prog mode st
-      bitsEnd = ctxBitsAt st candidate end
+      bitsEnd = ctxBitsAt (envBitMask env) st candidate end
   -- The reverse closure of the match pc depends only on
   -- the context bits at the match end; cache its state id
   -- for the same reason as the forward start state.
-  startId <- case Map.lookup bitsEnd (envRevStart env) of
+  startId <- case IntMap.lookup bitsEnd (envRevStart env) of
     Just cached -> pure (Just cached)
     Nothing -> do
       let fresh =
@@ -673,7 +740,7 @@ revRun st startPos end mode = do
       mid <- revStateId fresh
       case mid of
         Just i ->
-          modify' (\e -> e {envRevStart = Map.insert bitsEnd i (envRevStart e)})
+          modify' (\e -> e {envRevStart = IntMap.insert bitsEnd i (envRevStart e)})
         Nothing -> pure ()
       pure mid
   case startId of
@@ -693,7 +760,7 @@ revRun st startPos end mode = do
         then pure best'
         else do
           let classIdx = classOf env (streamCpOrZero (pos - 1))
-              bits = ctxBitsAt st candidate (pos - 1)
+              bits = ctxBitsAt (envBitMask env) st candidate (pos - 1)
           target <- revTransition rid classIdx bits
           case target of
             Nothing -> pure Nothing
@@ -755,7 +822,8 @@ searchWithDFA ws env prog st startPos mode light
           anchored <- runVMWith ws prog st start end Anchored False
           case anchored of
             Just res
-              | vmrStreamCaps res == [start, end] -> pure (Just res, env2)
+              | take 2 (vmrStreamCaps res) == [start, end] ->
+                  pure (Just res, env2)
             _ -> do
               res <- pikeSearch
               pure (res, env2)
