@@ -143,6 +143,16 @@ runCase hin hout i c
   -- behaves correctly. Scoped caseless groups therefore
   -- measure oracle deviation and are skipped.
   | hasScopedCaseless (casePattern c) = pure ([], True, False)
+  -- Python regex FULLCASE backtracking mishandles a
+  -- quantified class that can consume a fold-expanding
+  -- code point a following atom also needs: [^x]+ss
+  -- fails on "aß" although [^x]ss and a+ss match. Cases
+  -- with a quantified class and a fold-expanding code
+  -- point in the text measure that oracle bug and are
+  -- skipped.
+  | hasQuantifiedClass (casePattern c)
+      && T.any isFoldExpanding (caseText c) =
+      pure ([], True, False)
   | otherwise = do
       reply <- queryOracle hin hout i (casePattern c) (caseText c)
       runCaseWithReply reply i c
@@ -159,6 +169,25 @@ hasScopedCaseless pat = go (T.unpack pat)
             (':' : _) | 'i' `elem` flags -> True
             _ -> go rest
     go (_ : rest) = go rest
+
+-- | Whether the pattern quantifies a character class
+-- directly, e.g. @[^x]+@.
+hasQuantifiedClass :: T.Text -> Bool
+hasQuantifiedClass pat = go (T.unpack pat)
+  where
+    go [] = False
+    go ('\\' : _ : rest) = go rest
+    go (']' : q : _) | q `elem` ("+*{" :: String) = True
+    go (_ : rest) = go rest
+
+-- | Code points whose full case folding is longer than
+-- one code point.
+isFoldExpanding :: Char -> Bool
+isFoldExpanding ch =
+  ch
+    `elem` ( "\x00DF\x1E9E\xFB00\xFB01\xFB02\xFB03\xFB04\xFB05\xFB06"
+               :: String
+           )
 
 runCaseWithReply :: OracleReply -> Int -> Case -> IO ([String], Bool, Bool)
 runCaseWithReply reply i c = do

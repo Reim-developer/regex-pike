@@ -261,22 +261,25 @@ matchRepeat ::
 matchRepeat ctx e mn mx greed count pos caps k budget
   | budget <= 0 = (Nothing, budget)
   | otherwise = case greed of
-      Greedy -> tryMore `orElse` tryStop
-      Lazy -> tryStop `orElse` tryMore
+      Greedy -> tryMore (budget - 1) `orElse` tryStop
+      Lazy -> tryStop (budget - 1) `orElse` tryMore
   where
+    -- The remaining budget threads through failed
+    -- alternatives: discarding it would let backtracking
+    -- burn unbounded time without exhausting the budget.
     orElse (Just r, b) _ = (Just r, b)
-    orElse (Nothing, _) other = other
-    tryStop
-      | count >= mn = k pos caps (budget - 1)
-      | otherwise = (Nothing, budget - 1)
-    tryMore
-      | maybe False (count >=) mx = (Nothing, budget - 1)
-      | otherwise = matchAst ctx e pos caps next (budget - 1)
+    orElse (Nothing, b) other = other b
+    tryStop b
+      | count >= mn = k pos caps b
+      | otherwise = (Nothing, b)
+    tryMore b
+      | maybe False (count >=) mx = (Nothing, b)
+      | otherwise = matchAst ctx e pos caps next b
       where
-        next p caps' b
-          | p == pos = k p caps' b
+        next p caps' b'
+          | p == pos = k p caps' b'
           | otherwise =
-              matchRepeat ctx e mn mx greed (count + 1) p caps' k b
+              matchRepeat ctx e mn mx greed (count + 1) p caps' k b'
 
 -- Segments: (starter, marks sorted by (ccc, cp)).
 type Segment = (Maybe Word32, [Word32])
