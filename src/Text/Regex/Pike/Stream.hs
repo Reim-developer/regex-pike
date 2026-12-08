@@ -124,7 +124,54 @@ flagChar = 64
 -- the canonical (decomposed) stream. The input must be
 -- valid UTF-8.
 buildStream :: Bool -> Needs -> BS.ByteString -> Stream
-buildStream canonical needs bytes =
+buildStream canonical needs bytes
+  | BS.all (< 128) bytes = buildStreamAscii needs bytes
+  | otherwise = buildStreamGeneral canonical needs bytes
+
+-- ASCII input decomposes to itself with every boundary
+-- flag set, so the stream vectors are identities and only
+-- the UAX #29 boundary flags need computation.
+buildStreamAscii :: Needs -> BS.ByteString -> Stream
+buildStreamAscii needs bytes =
+  let n = BS.length bytes
+      origCps = map fromIntegral (BS.unpack bytes)
+      uaxVec bs =
+        VU.fromList (map (\b -> if b then (1 :: Word8) else 0) bs)
+      graphemeVec =
+        if needGrapheme needs
+          then uaxVec (graphemeBoundaries origCps)
+          else VU.replicate (n + 1) 0
+      wordVec =
+        if needWord needs
+          then uaxVec (wordBoundaries origCps)
+          else VU.replicate (n + 1) 0
+      sentenceVec =
+        if needSentence needs
+          then uaxVec (sentenceBoundaries origCps)
+          else VU.replicate (n + 1) 0
+      base = flagOrig .|. flagChar .|. flagCanonical .|. flagUnit
+      flags =
+        VU.generate (n + 1) $ \pos ->
+          base
+            .|. (if VU.unsafeIndex graphemeVec pos == 1 then flagGrapheme else 0)
+            .|. (if VU.unsafeIndex wordVec pos == 1 then flagWord else 0)
+            .|. (if VU.unsafeIndex sentenceVec pos == 1 then flagSentence else 0)
+      identity = VU.generate (n + 1) id
+   in Stream
+        { stCps = VU.fromList origCps
+        , stOwner = VU.generate n id
+        , stBytePos = identity
+        , stCharPos = identity
+        , stByteOffs = identity
+        , stFlags = flags
+        , stOrigPos = identity
+        , stLen = n
+        , stOrigLen = n
+        , stByteLen = n
+        }
+
+buildStreamGeneral :: Bool -> Needs -> BS.ByteString -> Stream
+buildStreamGeneral canonical needs bytes =
   let (origCps, byteStarts) = decodeAll bytes
       origLen = length origCps
       byteLen = BS.length bytes
@@ -246,20 +293,23 @@ buildStream canonical needs bytes =
 -- Canonically equivalent texts then yield identical stream
 -- code points.
 canonicalOrder :: [(Word32, Int)] -> [(Word32, Int)]
-canonicalOrder = concatMap orderSegment . segments
+canonicalOrder entries =
+  map (\(cp, o, _) -> (cp, o)) (concatMap orderSegment (segments decorated))
   where
+    decorated = [(cp, o, cccOf cp) | (cp, o) <- entries]
     segments [] = []
     segments (e : es)
-      | cccOf (fst e) == 0 =
-          let (marks, rest) = span (\x -> cccOf (fst x) /= 0) es
+      | ccc e == 0 =
+          let (marks, rest) = span (\x -> ccc x /= 0) es
            in (e : marks) : segments rest
       | otherwise =
-          let (marks, rest) = span (\x -> cccOf (fst x) /= 0) (e : es)
+          let (marks, rest) = span (\x -> ccc x /= 0) (e : es)
            in marks : segments rest
     orderSegment [] = []
     orderSegment (e : es)
-      | cccOf (fst e) == 0 = e : sortBy (comparing (cccOf . fst)) es
-      | otherwise = sortBy (comparing (cccOf . fst)) (e : es)
+      | ccc e == 0 = e : sortBy (comparing ccc) es
+      | otherwise = sortBy (comparing ccc) (e : es)
+    ccc (_, _, c) = c
 
 decodeAll :: BS.ByteString -> ([Word32], [Int])
 decodeAll bytes = go 0

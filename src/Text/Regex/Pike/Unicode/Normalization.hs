@@ -49,7 +49,9 @@ cccTable = Map.fromList cccList
 
 -- | Canonical combining class of a code point (0 for starters).
 cccOf :: Word32 -> Word32
-cccOf cp = Map.findWithDefault 0 cp cccTable
+cccOf cp
+  | cp < 0x300 = 0
+  | otherwise = Map.findWithDefault 0 cp cccTable
 
 decompTable :: Map.Map Word32 [Word32]
 decompTable = Map.fromList decompList
@@ -82,11 +84,13 @@ hangulDecompose cp
 -- including the algorithmic Hangul decomposition). The result
 -- has length 1 to 4 and is not reordered.
 decomposeCp :: Word32 -> [Word32]
-decomposeCp cp = case hangulDecompose cp of
-  Just parts -> parts
-  Nothing -> case Map.lookup cp decompTable of
-    Just parts -> concatMap decomposeCp parts
-    Nothing -> [cp]
+decomposeCp cp
+  | cp < 0xC0 = [cp]
+  | otherwise = case hangulDecompose cp of
+      Just parts -> parts
+      Nothing -> case Map.lookup cp decompTable of
+        Just parts -> concatMap decomposeCp parts
+        Nothing -> [cp]
 
 -- | Full compatibility decomposition of one code point.
 decomposeCompatCp :: Word32 -> [Word32]
