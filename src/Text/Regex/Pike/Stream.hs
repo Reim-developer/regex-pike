@@ -2,23 +2,27 @@
 --
 -- Matching runs over a stream of code points derived from
 -- the input text. In canonical mode each original code point
--- is replaced by its canonical decomposition (at most four
--- code points, in original order, without reordering); in
--- identity mode the stream is the text itself. Every stream
--- position records the byte and code-point offsets of the
--- original text it belongs to, so match spans are always
--- reported in original offsets. Positions at original
--- code-point boundaries are flagged, as are UAX #29
--- grapheme, word, and sentence boundaries when the program
--- needs them.
+-- is replaced by its canonical decomposition, and the
+-- combining marks of each normalization segment are placed
+-- in canonical order (stable sort by canonical combining
+-- class), so canonically equivalent texts yield the same
+-- stream code points. In identity mode the stream is the
+-- text itself. UAX #29 grapheme, word, and sentence
+-- boundaries are flagged when the program needs them.
 --
--- Invariants: capture saves happen only at original
--- boundaries (the compiler asserts an original boundary
--- before every save), so the offsets recorded at internal
--- positions are never reported as span endpoints. Match
--- boundaries in canonical mode additionally align to
--- canonical boundaries, so a match never splits a starter
--- from its combining marks.
+-- Boundary model. A stream position is an /original
+-- boundary/ when no original code point has stream entries
+-- on both sides of it; match and capture boundaries are
+-- original boundaries, so every reported span covers whole
+-- original code points. A position is a /character
+-- boundary/ when the original code points before it form a
+-- prefix of the text; character boundaries carry the
+-- grapheme, word, and sentence flags. A /canonical
+-- boundary/ does not split a starter from its combining
+-- marks; match boundaries in canonical mode are canonical
+-- boundaries. The span of a stream interval @[s,e)@ between
+-- original boundaries is the range of original code points
+-- owning its entries: @[minOwner, maxOwner+1)@.
 module Text.Regex.Pike.Stream
   ( Needs (..)
   , noNeeds
@@ -29,6 +33,7 @@ module Text.Regex.Pike.Stream
   , bytePosAt
   , charPosAt
   , isOrigBoundary
+  , isCharBoundary
   , isGraphemeBoundary
   , isWordBoundaryUax
   , isSentenceBoundary
@@ -36,11 +41,14 @@ module Text.Regex.Pike.Stream
   , isUnitBoundary
   , streamPosOfChar
   , nextOrigBoundary
+  , charSpanOf
+  , byteSpanOf
   ) where
 
 import Data.Bits ((.&.), (.|.))
 import qualified Data.ByteString as BS
-import qualified Data.IntSet as IntSet
+import Data.List (sortBy)
+import Data.Ord (comparing)
 import qualified Data.Vector as V
 import qualified Data.Vector.Unboxed as VU
 import Data.Word (Word32, Word8)
@@ -71,18 +79,28 @@ noNeeds = Needs False False False
 data Stream = Stream
   { -- | Stream code points.
     stCps :: !(VU.Vector Word32)
-  , -- | Byte offset of the original code point containing
-    -- each position (the text byte length at the end).
+  , -- | Original code-point index owning each stream entry;
+    -- length @stLen@.
+    stOwner :: !(VU.Vector Int)
+  , -- | Byte offset of the first original code point not
+    -- fully before each position (the text byte length at
+    -- the end).
     stBytePos :: !(VU.Vector Int)
-  , -- | Index of the original code point containing each
-    -- position (the original length at the end).
+  , -- | Number of original code points touched before each
+    -- position: one plus the greatest owner before it (the
+    -- original length at the end). At a character boundary
+    -- this is the index of the next original code point.
     stCharPos :: !(VU.Vector Int)
+  , -- | Byte offset of each original code point boundary;
+    -- length @stOrigLen + 1@.
+    stByteOffs :: !(VU.Vector Int)
   , -- | Boundary flags per position: bit 0 original boundary,
     -- bit 1 grapheme, bit 2 word (UAX #29), bit 3 sentence,
-    -- bit 4 canonical boundary.
+    -- bit 4 canonical boundary, bit 5 canonical unit
+    -- boundary, bit 6 character boundary.
     stFlags :: !(VU.Vector Word8)
-  , -- | Stream position of each original code-point boundary;
-    -- length @stOrigLen + 1@.
+  , -- | Stream position of each original code-point boundary
+    -- by entry count; length @stOrigLen + 1@.
     stOrigPos :: !(VU.Vector Int)
   , -- | Number of stream code points.
     stLen :: !Int
@@ -93,13 +111,14 @@ data Stream = Stream
   }
   deriving (Show)
 
-flagOrig, flagGrapheme, flagWord, flagSentence, flagCanonical, flagUnit :: Word8
+flagOrig, flagGrapheme, flagWord, flagSentence, flagCanonical, flagUnit, flagChar :: Word8
 flagOrig = 1
 flagGrapheme = 2
 flagWord = 4
 flagSentence = 8
 flagCanonical = 16
 flagUnit = 32
+flagChar = 64
 
 -- | Build the stream for a UTF-8 input. The boolean selects
 -- the canonical (decomposed) stream. The input must be
@@ -110,24 +129,58 @@ buildStream canonical needs bytes =
       origLen = length origCps
       byteLen = BS.length bytes
       pieces =
-        [ (if canonical then decomposeCp cp else [cp], byteStart, charIdx)
-        | (cp, byteStart, charIdx) <-
-            zip3 origCps byteStarts [0 ..]
+        [ if canonical then decomposeCp cp else [cp]
+        | cp <- origCps
         ]
-      cps = concatMap (\(seq', _, _) -> seq') pieces
+      rawEntries =
+        [ (cp, charIdx)
+        | (seq', charIdx) <- zip pieces [0 ..]
+        , cp <- seq'
+        ]
+      entries =
+        if canonical
+          then canonicalOrder rawEntries
+          else rawEntries
+      cps = map fst entries
       streamLen = length cps
-      origPos =
-        scanl (+) 0 [length seq' | (seq', _, _) <- pieces]
-      bytePos =
-        concatMap
-          (\(seq', byteStart, _) -> replicate (length seq') byteStart)
-          pieces
-          ++ [byteLen]
-      charPos =
-        concatMap
-          (\(seq', _, charIdx) -> replicate (length seq') charIdx)
-          pieces
-          ++ [origLen]
+      origPos = scanl (+) 0 (map length pieces)
+      origPosVec = VU.fromList origPos
+      byteOffsVec = VU.fromList (byteStarts ++ [byteLen])
+      ownerVec = VU.fromList (map snd entries)
+      -- charPos p = 1 + greatest owner before p (0 at p = 0).
+      charPosVec =
+        VU.fromList
+          (scanl (\acc o -> max acc (o + 1)) 0 (map snd entries))
+      -- A position is an original boundary when no original
+      -- code point has entries on both sides of it: the
+      -- greatest last-entry index among code points starting
+      -- before it must precede it.
+      firstIdxVec =
+        VU.accumulate
+          min
+          (VU.replicate origLen (streamLen + 1))
+          (VU.fromList (zip (map snd entries) [0 ..]))
+      lastIdxVec =
+        VU.accumulate
+          max
+          (VU.replicate origLen (-1))
+          (VU.fromList (zip (map snd entries) [0 ..]))
+      lastAtFirstVec =
+        VU.accumulate
+          max
+          (VU.replicate (streamLen + 1) (-1))
+          ( VU.fromList
+              [ (VU.unsafeIndex firstIdxVec c, VU.unsafeIndex lastIdxVec c)
+              | c <- [0 .. origLen - 1]
+              ]
+          )
+      prefixMaxVec = VU.scanl max (-1) lastAtFirstVec
+      reportable pos = VU.unsafeIndex prefixMaxVec pos < pos
+      charBoundary pos =
+        VU.unsafeIndex origPosVec (VU.unsafeIndex charPosVec pos) == pos
+      bytePosVec =
+        VU.generate (streamLen + 1) $ \pos ->
+          VU.unsafeIndex byteOffsVec (VU.unsafeIndex charPosVec pos)
       graphemeFlags =
         V.fromList
           ( if needGrapheme needs
@@ -147,19 +200,18 @@ buildStream canonical needs bytes =
               else replicate (origLen + 1) False
           )
       cpsVec = VU.fromList cps
-      charPosVec = VU.fromList charPos
-      flagsAt charIdx =
-        flagOrig
-          .|. (if V.unsafeIndex graphemeFlags charIdx then flagGrapheme else 0)
+      uaxFlagsAt charIdx =
+        (if V.unsafeIndex graphemeFlags charIdx then flagGrapheme else 0)
           .|. (if V.unsafeIndex wordFlags charIdx then flagWord else 0)
           .|. (if V.unsafeIndex sentenceFlags charIdx then flagSentence else 0)
-      origSet = IntSet.fromList origPos
       flags =
         VU.generate (streamLen + 1) $ \pos ->
-          ( if IntSet.member pos origSet
-              then flagsAt (VU.unsafeIndex charPosVec pos)
-              else 0
-          )
+          (if reportable pos then flagOrig else 0)
+            .|. (if charBoundary pos then flagChar else 0)
+            .|. ( if charBoundary pos
+                    then uaxFlagsAt (VU.unsafeIndex charPosVec pos)
+                    else 0
+                )
             .|. ( if pos == 0
                     || pos == streamLen
                     || cccOf (VU.unsafeIndex cpsVec pos) == 0
@@ -169,25 +221,45 @@ buildStream canonical needs bytes =
             .|. ( if pos == 0
                     || pos == streamLen
                     || ( cccOf (VU.unsafeIndex cpsVec pos) == 0
-                           && not
-                             ( hangulContinuation
-                                 (VU.unsafeIndex cpsVec (pos - 1))
-                                 (VU.unsafeIndex cpsVec pos)
-                             )
+                           && not (hangulChainAt cpsVec pos)
                        )
                     then flagUnit
                     else 0
                 )
    in Stream
         { stCps = cpsVec
-        , stBytePos = VU.fromList bytePos
+        , stOwner = ownerVec
+        , stBytePos = bytePosVec
         , stCharPos = charPosVec
+        , stByteOffs = byteOffsVec
         , stFlags = flags
-        , stOrigPos = VU.fromList origPos
+        , stOrigPos = origPosVec
         , stLen = streamLen
         , stOrigLen = origLen
         , stByteLen = byteLen
         }
+
+-- Place the combining marks of each normalization segment
+-- in canonical order: a stable sort by canonical combining
+-- class within the run of non-starters following each
+-- starter (leading non-starters form their own segment).
+-- Canonically equivalent texts then yield identical stream
+-- code points.
+canonicalOrder :: [(Word32, Int)] -> [(Word32, Int)]
+canonicalOrder = concatMap orderSegment . segments
+  where
+    segments [] = []
+    segments (e : es)
+      | cccOf (fst e) == 0 =
+          let (marks, rest) = span (\x -> cccOf (fst x) /= 0) es
+           in (e : marks) : segments rest
+      | otherwise =
+          let (marks, rest) = span (\x -> cccOf (fst x) /= 0) (e : es)
+           in marks : segments rest
+    orderSegment [] = []
+    orderSegment (e : es)
+      | cccOf (fst e) == 0 = e : sortBy (comparing (cccOf . fst)) es
+      | otherwise = sortBy (comparing (cccOf . fst)) (e : es)
 
 decodeAll :: BS.ByteString -> ([Word32], [Int])
 decodeAll bytes = go 0
@@ -230,11 +302,18 @@ hasFlag flag st pos =
     && VU.unsafeIndex (stFlags st) pos .&. flag /= 0
 {-# INLINE hasFlag #-}
 
--- | Whether a stream position is an original code-point
--- boundary.
+-- | Whether a stream position is an original boundary: no
+-- original code point has stream entries on both sides of
+-- it, so spans may begin and end there.
 isOrigBoundary :: Stream -> Int -> Bool
 isOrigBoundary = hasFlag flagOrig
 {-# INLINE isOrigBoundary #-}
+
+-- | Whether a stream position is a character boundary: the
+-- original code points before it form a prefix of the text.
+isCharBoundary :: Stream -> Int -> Bool
+isCharBoundary = hasFlag flagChar
+{-# INLINE isCharBoundary #-}
 
 -- | Whether a stream position is an extended grapheme
 -- cluster boundary. Always 'False' when the stream was built
@@ -271,16 +350,26 @@ isUnitBoundary :: Stream -> Int -> Bool
 isUnitBoundary = hasFlag flagUnit
 {-# INLINE isUnitBoundary #-}
 
--- Whether code point b continues a Hangul jamo sequence
--- after code point a (L+V or LV+T composition pairs).
-hangulContinuation :: Word32 -> Word32 -> Bool
-hangulContinuation a b =
-  (isL a && isV b) || ((isLV a || isV a) && isT b)
+-- Whether a canonical unit continues across the stream
+-- position @pos@ because of a Hangul jamo sequence: a V
+-- jamo after an L jamo, or a T jamo after an L+V pair.
+-- A bare V does not chain to T: V+T without a preceding L
+-- composes to nothing, so the boundary between them exists
+-- in every canonically equivalent form and a unit boundary
+-- must fall there. The stream is decomposed, so precomposed
+-- syllables appear as their jamo and need no separate case.
+hangulChainAt :: VU.Vector Word32 -> Int -> Bool
+hangulChainAt cps pos
+  | pos <= 0 || pos >= VU.length cps = False
+  | isV cur && isL prev = True
+  | isT cur && isV prev && pos >= 2 && isL (VU.unsafeIndex cps (pos - 2)) = True
+  | otherwise = False
   where
+    cur = VU.unsafeIndex cps pos
+    prev = VU.unsafeIndex cps (pos - 1)
     isL x = x >= 0x1100 && x < 0x1160
     isV x = x >= 0x1160 && x < 0x11A8
     isT x = x >= 0x11A8 && x < 0x1200
-    isLV x = x >= 0xAC00 && x < 0xD7A4 && (x - 0xAC00) `mod` 28 == 0
 
 -- | Stream position of an original code-point boundary.
 streamPosOfChar :: Stream -> Int -> Int
@@ -294,3 +383,26 @@ nextOrigBoundary :: Stream -> Int -> Int
 nextOrigBoundary st pos =
   streamPosOfChar st (charPosAt st pos + 1)
 {-# INLINE nextOrigBoundary #-}
+
+-- | The original code-point span of a stream interval
+-- between original boundaries: the range of original code
+-- points owning its entries. An empty interval maps to the
+-- character position at its endpoint.
+charSpanOf :: Stream -> Int -> Int -> (Int, Int)
+charSpanOf st s e
+  | s >= e =
+      let k = VU.unsafeIndex (stCharPos st) s in (k, k)
+  | otherwise =
+      let owners = VU.slice s (e - s) (stOwner st)
+       in (VU.minimum owners, VU.maximum owners + 1)
+{-# INLINE charSpanOf #-}
+
+-- | The byte span of a stream interval between original
+-- boundaries.
+byteSpanOf :: Stream -> Int -> Int -> (Int, Int)
+byteSpanOf st s e =
+  let (lo, hi) = charSpanOf st s e
+   in ( VU.unsafeIndex (stByteOffs st) lo
+      , VU.unsafeIndex (stByteOffs st) hi
+      )
+{-# INLINE byteSpanOf #-}

@@ -192,23 +192,13 @@ data VMWorkspace s = VMWorkspace
   , wsClist :: !(MVU.MVector s Int)
   , wsNlist :: !(MVU.MVector s Int)
   , wsSeen :: !(MVU.MVector s Int)
-  , wsCapsB0 :: !(MVU.MVector s Int)
-  , wsCapsC0 :: !(MVU.MVector s Int)
   , wsCapsS0 :: !(MVU.MVector s Int)
-  , wsCapsB1 :: !(MVU.MVector s Int)
-  , wsCapsC1 :: !(MVU.MVector s Int)
   , wsCapsS1 :: !(MVU.MVector s Int)
-  , wsWorkB :: !(MVU.MVector s Int)
-  , wsWorkC :: !(MVU.MVector s Int)
   , wsWorkS :: !(MVU.MVector s Int)
-  , wsBestB :: !(MVU.MVector s Int)
-  , wsBestC :: !(MVU.MVector s Int)
   , wsBestS :: !(MVU.MVector s Int)
   , wsStackTag :: !(MVU.MVector s Int)
   , wsStackA :: !(MVU.MVector s Int)
   , wsStackB :: !(MVU.MVector s Int)
-  , wsStackC :: !(MVU.MVector s Int)
-  , wsStackD :: !(MVU.MVector s Int)
   }
 
 -- | Allocate a workspace for a program. Capture banks are
@@ -225,18 +215,8 @@ newVMWorkspace prog = do
     <*> MVU.new n
     <*> MVU.new (n * stride)
     <*> MVU.new (n * stride)
-    <*> MVU.new (n * stride)
-    <*> MVU.new (n * stride)
-    <*> MVU.new (n * stride)
-    <*> MVU.new (n * stride)
     <*> MVU.new stride
     <*> MVU.new stride
-    <*> MVU.new stride
-    <*> MVU.new stride
-    <*> MVU.new stride
-    <*> MVU.new stride
-    <*> MVU.new stackCap
-    <*> MVU.new stackCap
     <*> MVU.new stackCap
     <*> MVU.new stackCap
     <*> MVU.new stackCap
@@ -280,23 +260,13 @@ runVMCountedWith ws prog stream startPos endLimit mode light = do
       -- capture row of a same-pc thread still pending in the
       -- current list (its snapshot is taken later in the same
       -- pass).
-      capsB0 = wsCapsB0 ws
-      capsC0 = wsCapsC0 ws
       capsS0 = wsCapsS0 ws
-      capsB1 = wsCapsB1 ws
-      capsC1 = wsCapsC1 ws
       capsS1 = wsCapsS1 ws
-      workB = wsWorkB ws
-      workC = wsWorkC ws
       workS = wsWorkS ws
-      bestB = wsBestB ws
-      bestC = wsBestC ws
       bestS = wsBestS ws
       stackTag = wsStackTag ws
       stackA = wsStackA ws
       stackB = wsStackB ws
-      stackC = wsStackC ws
-      stackD = wsStackD ws
   MVU.set seen 0
   let copyRow src dst rowOff = go 0
         where
@@ -306,27 +276,19 @@ runVMCountedWith ws prog stream startPos endLimit mode light = do
                 v <- MVU.unsafeRead src (rowOff + s)
                 MVU.unsafeWrite dst s v
                 go (s + 1)
-      commitRow dstB dstC dstS pc = go 0
+      commitRow dstS pc = go 0
         where
           go s
             | s >= slots = pure ()
             | otherwise = do
-                vb <- MVU.unsafeRead workB s
-                MVU.unsafeWrite dstB (pc * stride + s) vb
-                vc <- MVU.unsafeRead workC s
-                MVU.unsafeWrite dstC (pc * stride + s) vc
                 vs <- MVU.unsafeRead workS s
                 MVU.unsafeWrite dstS (pc * stride + s) vs
                 go (s + 1)
-      snapshot srcB srcC srcS pc = go 0
+      snapshot srcS pc = go 0
         where
           go s
             | s >= slots = pure ()
             | otherwise = do
-                vb <- MVU.unsafeRead srcB (pc * stride + s)
-                MVU.unsafeWrite bestB s vb
-                vc <- MVU.unsafeRead srcC (pc * stride + s)
-                MVU.unsafeWrite bestC s vc
                 vs <- MVU.unsafeRead srcS (pc * stride + s)
                 MVU.unsafeWrite bestS s vs
                 go (s + 1)
@@ -336,25 +298,18 @@ runVMCountedWith ws prog stream startPos endLimit mode light = do
       -- Epsilon closure: add pc0 and everything reachable
       -- from it at stream position pos to the thread list,
       -- in priority order. Save instructions record the
-      -- position's original offsets; saves happen only at
-      -- original boundaries, so the recorded offsets are
-      -- exact span endpoints.
-      addThread dstB dstC dstS srcB srcC srcS list gen len0 pc0 srcRow pos = do
+      -- stream position; byte and code-point spans are
+      -- derived from stream capture pairs when the match
+      -- completes, since a span endpoint depends on both
+      -- ends of its interval under canonical reordering.
+      addThread dstS srcS list gen len0 pc0 srcRow pos = do
         if srcRow < 0
-          then do
-            MVU.set workB (-1)
-            MVU.set workC (-1)
-            MVU.set workS (-1)
-          else do
-            copyRow srcB workB (srcRow * stride)
-            copyRow srcC workC (srcRow * stride)
-            copyRow srcS workS (srcRow * stride)
+          then MVU.set workS (-1)
+          else copyRow srcS workS (srcRow * stride)
         pushPc 0 pc0
         closure list gen 1 len0
         where
           ctx = assertCtxAt stream pos
-          posB = bytePosAt stream pos
-          posC = charPosAt stream pos
           closure lst g !sp !len
             | sp == 0 = pure len
             | otherwise = do
@@ -363,11 +318,7 @@ runVMCountedWith ws prog stream startPos endLimit mode light = do
                 if tag == 1
                   then do
                     slot <- MVU.unsafeRead stackA sp'
-                    oldB <- MVU.unsafeRead stackB sp'
-                    oldC <- MVU.unsafeRead stackC sp'
-                    oldS <- MVU.unsafeRead stackD sp'
-                    MVU.unsafeWrite workB slot oldB
-                    MVU.unsafeWrite workC slot oldC
+                    oldS <- MVU.unsafeRead stackB sp'
                     MVU.unsafeWrite workS slot oldS
                     closure lst g sp' len
                   else do
@@ -394,16 +345,10 @@ runVMCountedWith ws prog stream startPos endLimit mode light = do
                                 pushPc sp' (pc + 1)
                                 closure lst g (sp' + 1) len
                             | otherwise -> do
-                                oldB <- MVU.unsafeRead workB s
-                                oldC <- MVU.unsafeRead workC s
                                 oldS <- MVU.unsafeRead workS s
                                 MVU.unsafeWrite stackTag sp' 1
                                 MVU.unsafeWrite stackA sp' s
-                                MVU.unsafeWrite stackB sp' oldB
-                                MVU.unsafeWrite stackC sp' oldC
-                                MVU.unsafeWrite stackD sp' oldS
-                                MVU.unsafeWrite workB s posB
-                                MVU.unsafeWrite workC s posC
+                                MVU.unsafeWrite stackB sp' oldS
                                 MVU.unsafeWrite workS s pos
                                 pushPc (sp' + 1) (pc + 1)
                                 closure lst g (sp' + 2) len
@@ -414,14 +359,14 @@ runVMCountedWith ws prog stream startPos endLimit mode light = do
                             | otherwise -> closure lst g sp' len
             where
               commit pc = do
-                commitRow dstB dstC dstS pc
+                commitRow dstS pc
                 MVU.unsafeWrite lst len pc
                 closure lst g (sp - 1) (len + 1)
       -- Process one thread list at position pos: consuming
       -- instructions that match the stream code point at pos
       -- advance into the next list; IMatch snapshots the
       -- captures and (unless longest) cuts the rest.
-      process clist clistB clistC clistS clistLen nlist nlistB nlistC nlistS ngen pos steps0 =
+      process clist clistS clistLen nlist nlistS ngen pos steps0 =
         go 0 0 False steps0
         where
           nextCp = if pos < limit then streamCpInt stream pos else -1
@@ -450,7 +395,7 @@ runVMCountedWith ws prog stream startPos endLimit mode light = do
                         advance pc
                     | otherwise -> go (i + 1) nlen matched (steps + 1)
                   IMatch -> do
-                    snapshot clistB clistC clistS pc
+                    snapshot clistS pc
                     if longest
                       then go (i + 1) nlen True (steps + 1)
                       else pure (nlen, True, steps + 1)
@@ -459,11 +404,7 @@ runVMCountedWith ws prog stream startPos endLimit mode light = do
               advance pc = do
                 nlen' <-
                   addThread
-                    nlistB
-                    nlistC
                     nlistS
-                    clistB
-                    clistC
                     clistS
                     nlist
                     ngen
@@ -475,9 +416,15 @@ runVMCountedWith ws prog stream startPos endLimit mode light = do
       finish matched steps
         | not matched = pure (Nothing, steps)
         | otherwise = do
-            bs <- take slots . VU.toList <$> VU.freeze bestB
-            cs <- take slots . VU.toList <$> VU.freeze bestC
             ss <- take slots . VU.toList <$> VU.freeze bestS
+            let pairs (a : b : rest) = (a, b) : pairs rest
+                pairs _ = []
+                conv f (a, b)
+                  | a < 0 || b < 0 = (-1, -1)
+                  | otherwise = f stream a b
+                flatten = concatMap (\(a, b) -> [a, b])
+                bs = flatten (map (conv byteSpanOf) (pairs ss))
+                cs = flatten (map (conv charSpanOf) (pairs ss))
             pure (Just (VMResult bs cs ss steps), steps)
       injectHere pos = case mode of
         Anchored -> pos == startPos
@@ -487,16 +434,16 @@ runVMCountedWith ws prog stream startPos endLimit mode light = do
         Prefiltered firstCps prefixes ->
           isCandidateAt stream firstCps prefixes pos
             && (not graphemeMode || isGraphemeBoundary stream pos)
-      loop clist clistB clistC clistS nlist nlistB nlistC nlistS !gen !pos !clistLen !matched !steps
+      loop clist clistS nlist nlistS !gen !pos !clistLen !matched !steps
         | gen > 1000000000000 = do
             MVU.set seen 0
-            loop clist clistB clistC clistS nlist nlistB nlistC nlistS 1 pos clistLen matched steps
+            loop clist clistS nlist nlistS 1 pos clistLen matched steps
         | clistLen == 0 && not matched, Prefiltered firstCps prefixes <- mode =
             case findCandidate stream firstCps prefixes pos limit of
               Nothing -> finish False steps
               Just cand
                 | cand > pos ->
-                    loop clist clistB clistC clistS nlist nlistB nlistC nlistS gen cand 0 matched steps
+                    loop clist clistS nlist nlistS gen cand 0 matched steps
                 | otherwise -> stepHere
         | otherwise = stepHere
         where
@@ -505,11 +452,7 @@ runVMCountedWith ws prog stream startPos endLimit mode light = do
               if not matched && injectHere pos
                 then
                   addThread
-                    clistB
-                    clistC
                     clistS
-                    clistB
-                    clistC
                     clistS
                     clist
                     gen
@@ -521,13 +464,9 @@ runVMCountedWith ws prog stream startPos endLimit mode light = do
             (nlistLen, matchedNow, steps') <-
               process
                 clist
-                clistB
-                clistC
                 clistS
                 clistLen1
                 nlist
-                nlistB
-                nlistC
                 nlistS
                 (gen + 1)
                 pos
@@ -541,12 +480,8 @@ runVMCountedWith ws prog stream startPos endLimit mode light = do
                   else
                     loop
                       nlist
-                      nlistB
-                      nlistC
                       nlistS
                       clist
-                      clistB
-                      clistC
                       clistS
                       (gen + 1)
                       (pos + 1)
@@ -556,4 +491,4 @@ runVMCountedWith ws prog stream startPos endLimit mode light = do
       isAnchored = case mode of
         Anchored -> True
         _ -> False
-  loop clist0 capsB0 capsC0 capsS0 nlist0 capsB1 capsC1 capsS1 1 startPos 0 False 0
+  loop clist0 capsS0 nlist0 capsS1 1 startPos 0 False 0

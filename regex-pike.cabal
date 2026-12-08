@@ -123,6 +123,8 @@ test-suite regex-pike-test
     Regressions.R030_NegatedFoldClass
     Regressions.R031_ClassSinglesPriority
     Regressions.R032_DotUnitOverconsume
+    Regressions.R033_HangulUnitChain
+    Regressions.R034_CanonicalMarkOrder
   hs-source-dirs:  test
   build-depends:
     base,
