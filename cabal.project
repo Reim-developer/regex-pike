@@ -1,1 +1,6 @@
 packages: .
+
+-- Build the benchmark component with `cabal build all`
+-- so CI typechecks it. Running criterion in CI is not
+-- required; benchmarks run locally for performance.md.
+benchmarks: True
