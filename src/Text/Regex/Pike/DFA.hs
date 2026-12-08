@@ -147,6 +147,16 @@ partitionPoints prog =
               (VU.toList (clStarts (V.unsafeIndex (progClasses prog) idx)))
               (VU.toList (clEnds (V.unsafeIndex (progClasses prog) idx)))
           )
+      IDispatch idx ->
+        concatMap
+          ( \(cl, _, _) ->
+              rangePoints
+                ( zip
+                    (VU.toList (clStarts cl))
+                    (VU.toList (clEnds cl))
+                )
+          )
+          (V.toList (dspEntries (V.unsafeIndex (progDispatches prog) idx)))
       _ -> []
     rangePoints rs =
       concatMap
@@ -206,13 +216,36 @@ consumingMatches prog pc rep = case decodeInst (VU.unsafeIndex (progInsts prog) 
   IAny dotAll crlf ->
     dotAll || (rep /= 10 && (not crlf || rep /= 13))
   IClass idx -> classMember (V.unsafeIndex (progClasses prog) idx) rep
+  IDispatch idx ->
+    any
+      (\(cl, _, _) -> classMember cl rep)
+      (V.toList (dspEntries (V.unsafeIndex (progDispatches prog) idx)))
   _ -> False
+
+-- | The pc a consuming instruction advances to on a code
+-- point, when it consumes it. A dispatch advances to the
+-- target of the first entry whose guard holds under the
+-- assertion context and whose ranges contain the code
+-- point, mirroring the Pike VM exactly.
+consumingTarget ::
+  Program -> AssertCtx -> Int -> Word32 -> Maybe Int
+consumingTarget prog ctx pc rep =
+  case decodeInst (VU.unsafeIndex (progInsts prog) pc) of
+    IDispatch idx ->
+      dispatchTarget
+        (V.unsafeIndex (progDispatches prog) idx)
+        (\k -> evalAssert k ctx)
+        rep
+    _
+      | consumingMatches prog pc rep -> Just (pc + 1)
+      | otherwise -> Nothing
 
 isConsuming :: Program -> Int -> Bool
 isConsuming prog pc = case decodeInst (VU.unsafeIndex (progInsts prog) pc) of
   IChar _ -> True
   IAny _ _ -> True
   IClass _ -> True
+  IDispatch _ -> True
   _ -> False
 
 -- ---------------------------------------------------------- assertion contexts
@@ -308,6 +341,7 @@ closureFwd prog ctx seen0 raw = go raw seen0 []
                 IChar _ -> go stack seen' (pc : acc)
                 IAny _ _ -> go stack seen' (pc : acc)
                 IClass _ -> go stack seen' (pc : acc)
+                IDispatch _ -> go stack seen' (pc : acc)
                 IMatch
                   | longest -> go stack seen' (pc : acc)
                   | otherwise -> (reverse (pc : acc), seen')
@@ -402,12 +436,12 @@ fwdStateById i = do
 computeFwd :: Program -> DFAEnv -> FwdState -> Int -> Int -> FwdState
 computeFwd prog env (pcs, matchedEver) classIdx bits =
   let rep = classRep env classIdx
-      raw =
-        [ pc + 1
-        | pc <- pcs
-        , consumingMatches prog pc rep
-        ]
       ctx = ctxFromBits bits
+      raw =
+        [ target
+        | pc <- pcs
+        , Just target <- [consumingTarget prog ctx pc rep]
+        ]
       (closed, seen) = closureFwd prog ctx IntSet.empty raw
       matchedNow = progMatchPc prog `elem` closed
       closed'
@@ -576,30 +610,45 @@ livePcs prog preds byTarget = go [progMatchPc prog] (IntSet.singleton (progMatch
             ]
        in go (new ++ rest) (foldr IntSet.insert acc new)
 
--- Consuming pcs grouped by the pc they advance to, so a
--- reverse step inspects only predecessors of the current
--- state set instead of scanning the whole program.
+-- Consuming pcs grouped by every pc they can advance to,
+-- so a reverse step inspects only predecessors of the
+-- current state set instead of scanning the whole program.
+-- A dispatch advances to one of its entry targets, so it
+-- is grouped under each of them.
 consumingByTarget :: Program -> Map.Map Int [Int]
 consumingByTarget prog =
   Map.fromListWith
     (++)
-    [ (pc + 1, [pc])
+    [ (target, [pc])
     | pc <- [0 .. programSize prog - 1]
-    , isConsuming prog pc
+    , target <- targetsOf pc
     ]
+  where
+    targetsOf pc =
+      case decodeInst (VU.unsafeIndex (progInsts prog) pc) of
+        IDispatch idx ->
+          [ t
+          | (_, _, t) <-
+              V.toList
+                (dspEntries (V.unsafeIndex (progDispatches prog) idx))
+          ]
+        _
+          | isConsuming prog pc -> [pc + 1]
+          | otherwise -> []
 
 computeRev :: DFAEnv -> IntSet.IntSet -> Int -> Int -> IntSet.IntSet
 computeRev env stateNext classIdx bits =
   let prog = envProg env
       rep = classRep env classIdx
+      ctx = ctxFromBits bits
       seeds =
         IntSet.fromList
           [ pc
           | target <- IntSet.toList stateNext
           , pc <- Map.findWithDefault [] target (envConsumingByTarget env)
-          , consumingMatches prog pc rep
+          , consumingTarget prog ctx pc rep == Just target
           ]
-   in reverseClosure prog (envPreds env) (ctxFromBits bits) seeds
+   in reverseClosure prog (envPreds env) ctx seeds
 
 -- Reverse run: the leftmost start reaching the match end.
 revRun ::

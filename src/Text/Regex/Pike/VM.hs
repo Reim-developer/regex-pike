@@ -332,6 +332,7 @@ runVMCountedWith ws prog stream startPos endLimit mode light = do
                           IChar _ -> commit pc
                           IAny _ _ -> commit pc
                           IClass _ -> commit pc
+                          IDispatch _ -> commit pc
                           IMatch -> commit pc
                           IJmp x -> do
                             pushPc sp' x
@@ -370,6 +371,7 @@ runVMCountedWith ws prog stream startPos endLimit mode light = do
         go 0 0 False steps0
         where
           nextCp = if pos < limit then streamCpInt stream pos else -1
+          ctx = assertCtxAt stream pos
           go !i !nlen !matched !steps
             | i >= clistLen = pure (nlen, matched, steps)
             | otherwise = do
@@ -394,6 +396,15 @@ runVMCountedWith ws prog stream startPos endLimit mode light = do
                           (fromIntegral nextCp) ->
                         advance pc
                     | otherwise -> go (i + 1) nlen matched (steps + 1)
+                  IDispatch idx
+                    | nextCp >= 0 ->
+                        case dispatchTarget
+                          (V.unsafeIndex (progDispatches prog) idx)
+                          (\k -> evalAssert k ctx)
+                          (fromIntegral nextCp) of
+                          Just target -> advanceTo target pc
+                          Nothing -> go (i + 1) nlen matched (steps + 1)
+                    | otherwise -> go (i + 1) nlen matched (steps + 1)
                   IMatch -> do
                     snapshot clistS pc
                     if longest
@@ -401,7 +412,8 @@ runVMCountedWith ws prog stream startPos endLimit mode light = do
                       else pure (nlen, True, steps + 1)
                   _ -> go (i + 1) nlen matched (steps + 1)
             where
-              advance pc = do
+              advance pc = advanceTo (pc + 1) pc
+              advanceTo target pc = do
                 nlen' <-
                   addThread
                     nlistS
@@ -409,7 +421,7 @@ runVMCountedWith ws prog stream startPos endLimit mode light = do
                     nlist
                     ngen
                     nlen
-                    (pc + 1)
+                    target
                     pc
                     (pos + 1)
                 go (i + 1) nlen' matched (steps + 1)

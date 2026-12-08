@@ -13,6 +13,8 @@ module Text.Regex.Pike.Program
   , Class (..)
   , makeClass
   , classMember
+  , Dispatch (..)
+  , dispatchTarget
   , Program (..)
   , programSize
   ) where
@@ -33,6 +35,11 @@ data Inst
   | -- | Dot: dot-all flag, CRLF flag.
     IAny !Bool !Bool
   | IClass !Int
+  | -- | Automaton-state dispatch: index into 'progDispatches'.
+    -- Consumes one code point and continues at the target
+    -- of the first entry whose guard holds and whose ranges
+    -- contain the code point; dies when no entry matches.
+    IDispatch !Int
   | ISplit !Int !Int
   | IJmp !Int
   | ISave !Int
@@ -40,7 +47,7 @@ data Inst
   | IMatch
   deriving (Eq, Show)
 
-opChar, opAny, opClass, opSplit, opJmp, opSave, opAssert, opMatch :: Word64
+opChar, opAny, opClass, opSplit, opJmp, opSave, opAssert, opMatch, opDispatch :: Word64
 opChar = 0
 opAny = 1
 opClass = 2
@@ -49,12 +56,14 @@ opJmp = 4
 opSave = 5
 opAssert = 6
 opMatch = 7
+opDispatch = 8
 
 encodeInst :: Inst -> Word64
 encodeInst inst = case inst of
   IChar c -> pack opChar (fromIntegral c) 0
   IAny d crlf -> pack opAny (boolBit d .|. (boolBit crlf `shiftL` 1)) 0
   IClass i -> pack opClass (fromIntegral i) 0
+  IDispatch i -> pack opDispatch (fromIntegral i) 0
   ISplit x y -> pack opSplit (fromIntegral x) (fromIntegral y)
   IJmp x -> pack opJmp (fromIntegral x) 0
   ISave s -> pack opSave (fromIntegral s) 0
@@ -75,6 +84,7 @@ decodeInst w =
         0 -> IChar (fromIntegral a)
         1 -> IAny (a .&. 1 == 1) (a .&. 2 == 2)
         2 -> IClass a
+        8 -> IDispatch a
         3 -> ISplit a b
         4 -> IJmp a
         5 -> ISave a
@@ -198,10 +208,36 @@ classMember cl cp
                     else True
 {-# INLINE classMember #-}
 
+-- | One automaton-state dispatch table: entries in priority
+-- order, each a class, an optional guard assertion evaluated
+-- at the current position, and a target program counter.
+-- Dispatch replaces a split chain over the state's
+-- transitions, so a state with many transitions costs one
+-- thread per position instead of one per transition.
+data Dispatch = Dispatch
+  { dspEntries :: !(V.Vector (Class, Maybe AssertKind, Int))
+  }
+  deriving (Eq, Show)
+
+-- | The target of the first entry whose guard holds and
+-- whose ranges contain the code point.
+dispatchTarget :: Dispatch -> (AssertKind -> Bool) -> Word32 -> Maybe Int
+dispatchTarget d guardOk cp = go 0
+  where
+    go i
+      | i >= V.length (dspEntries d) = Nothing
+      | otherwise =
+          let (cl, g, t) = V.unsafeIndex (dspEntries d) i
+           in if maybe True guardOk g && classMember cl cp
+                then Just t
+                else go (i + 1)
+{-# INLINE dispatchTarget #-}
+
 -- | A compiled pattern.
 data Program = Program
   { progInsts :: !(VU.Vector Word64)
   , progClasses :: !(V.Vector Class)
+  , progDispatches :: !(V.Vector Dispatch)
   , -- | Number of capture slots: @2 * (groups + 1)@.
     progSlots :: !Int
   , progGroupNames :: !(V.Vector (Maybe T.Text))

@@ -94,6 +94,7 @@ data EInst
   = EChar !Word32
   | EAny !Bool !Bool
   | EClass !Int
+  | EDispatch !Int
   | ESplit !Label !Label
   | EJmp !Label
   | ESave !Int
@@ -105,6 +106,8 @@ data CState = CState
   , cNextLabel :: !Label
   , cClasses :: ![Class]
   , cClassMap :: !(Map.Map Ranges Int)
+  , cDispatches :: ![Dispatch]
+  , cNextDispatch :: !Int
   , cAliases :: !(Map.Map Label Label)
   , cParams :: !CompileParams
   , cClassInfos :: !(Map.Map (ClassExpr, Bool, Bool) ClassInfo)
@@ -143,6 +146,8 @@ compileAst params ast = do
               , cNextLabel = 0
               , cClasses = []
               , cClassMap = Map.empty
+              , cDispatches = []
+              , cNextDispatch = 0
               , cAliases = Map.empty
               , cParams = params
               , cClassInfos = classInfos
@@ -154,7 +159,7 @@ compileAst params ast = do
             pure (resolve st)
       case runState (runExceptT build) initialState of
         (Left e, _) -> Left e
-        (Right insts, st)
+        (Right (insts, dispatches), st)
           | VU.length insts > cpCap params ->
               Left (tooLarge (VU.length insts))
           | otherwise ->
@@ -162,6 +167,7 @@ compileAst params ast = do
                 Program
                   { progInsts = insts
                   , progClasses = V.fromList (reverse (cClasses st))
+                  , progDispatches = dispatches
                   , progSlots = 2 * (cpGroups params + 1)
                   , progGroupNames = V.fromList (Nothing : cpNames params)
                   , progAnchored = anchoredAst ast
@@ -343,7 +349,7 @@ needsKind p = go
 
 -- ---------------------------------------------------------- emission
 
-resolve :: CState -> VU.Vector Word64
+resolve :: CState -> (VU.Vector Word64, V.Vector Dispatch)
 resolve st =
   let -- The code list is built by prepending, continuation first,
       -- so its head is the program entry.
@@ -353,12 +359,23 @@ resolve st =
           [ (l, pc)
           | (pc, (Just l, _)) <- zip [0 ..] code
           ]
-   in VU.fromList (map (encodeInst . convert labelPc . snd) code)
+      insts = VU.fromList (map (encodeInst . convert labelPc . snd) code)
+      dispatches =
+        V.fromList
+          [ Dispatch
+              ( V.map
+                  (\(cl, g, t) -> (cl, g, pcOf labelPc t))
+                  (dspEntries d)
+              )
+          | d <- reverse (cDispatches st)
+          ]
+   in (insts, dispatches)
   where
     convert m einst = case einst of
       EChar c -> IChar c
       EAny d crlf -> IAny d crlf
       EClass i -> IClass i
+      EDispatch i -> IDispatch i
       ESplit x y -> ISplit (pcOf m x) (pcOf m y)
       EJmp x -> IJmp (pcOf m x)
       ESave s -> ISave s
@@ -588,34 +605,51 @@ desugarRepeat e n mx greed =
 -- the enclosing match and capture boundaries align.
 emitAutomaton :: Automaton -> Label -> C Label
 emitAutomaton auto next = do
-  deadL <- emitDead
   acceptL <- emitLabeled (EJmp next)
   stateLabels <- V.fromList <$> mapM (const freshLabel) (auStates auto)
-  mapM_ (emitState deadL acceptL stateLabels) (zip [0 ..] (auStates auto))
+  mapM_ (emitState acceptL stateLabels) (zip [0 ..] (auStates auto))
   -- The entry jump is emitted last so it is physically
   -- first in the block: predecessors that fall through
   -- (assertions, saves) reach the start state, not
   -- whichever state block happens to be first.
   emitLabeled (EJmp (V.unsafeIndex stateLabels (auStart auto)))
   where
-    emitState deadL acceptL stateLabels (i, info) = do
-      transEntries <-
-        mapM (emitTransition stateLabels) (mergeTransitions (asiTransitions info))
-      let fallback = if asiAccept info then acceptL else deadL
-      entry <- chainSplits transEntries fallback
+    -- Each state emits one dispatch instruction over its
+    -- merged transitions; accepting states split to the
+    -- accept exit behind the dispatch, preserving the
+    -- transitions-over-accept priority of a split chain.
+    emitState acceptL stateLabels (i, info) = do
+      dIdx <- registerDispatch (mergeTransitions (asiTransitions info)) stateLabels
+      dL <- emitLabeled (EDispatch dIdx)
+      entry <-
+        if asiAccept info
+          then emitLabeled (ESplit dL acceptL)
+          else pure dL
       aliasLabel (V.unsafeIndex stateLabels i) entry
-    emitTransition stateLabels tr = do
-      _ <- emitLabeled (EJmp (V.unsafeIndex stateLabels (trTarget tr)))
-      consumeL <- emitConsumeRanges (trRanges tr)
-      case trGuard tr of
-        Just guard -> emitLabeled (EAssert guard)
-        Nothing -> pure consumeL
-    chainSplits [] fallback = pure fallback
-    chainSplits (t : ts) fallback = do
-      rest <- chainSplits ts fallback
-      emitLabeled (ESplit t rest)
+    registerDispatch :: [Transition] -> V.Vector Label -> C Int
+    registerDispatch transitions stateLabels = do
+      st <- get
+      let idx = cNextDispatch st
+          disp =
+            Dispatch
+              ( V.fromList
+                  [ ( makeClass (trRanges tr)
+                    , trGuard tr
+                    , V.unsafeIndex stateLabels (trTarget tr)
+                    )
+                  | tr <- transitions
+                  ]
+              )
+      modify'
+        ( \s ->
+            s
+              { cDispatches = disp : cDispatches s
+              , cNextDispatch = idx + 1
+              }
+        )
+      pure idx
     -- Transitions to the same target under the same guard
-    -- merge into one consume over the union of their ranges:
+    -- merge into one entry over the union of their ranges:
     -- full folding produces many feed transitions per state
     -- that differ only in their ranges.
     mergeTransitions transitions =

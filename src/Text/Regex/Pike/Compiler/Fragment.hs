@@ -13,10 +13,10 @@
 -- match @ß@.
 --
 -- Automata are determinized over sets of configurations, so
--- emission is a flat split chain per state and the Pike VM
--- explores at most one thread per state. Transition classes
--- are disjoint ranges, so transition priority never affects
--- the result.
+-- emission is one dispatch instruction per state and the
+-- Pike VM explores at most one thread per state. Transition
+-- classes are disjoint ranges, so transition priority never
+-- affects the result.
 {-# LANGUAGE CPP #-}
 module Text.Regex.Pike.Compiler.Fragment
   ( Transition (..)
@@ -87,28 +87,16 @@ data Automaton = Automaton
   deriving (Eq, Show)
 
 -- | Upper bound on the instruction count of emitting an
--- automaton: per merged transition a consume, a jump, and
--- a split, plus one for a guard when present; three for
--- the shared accept exit, dead end, and entry jump.
--- Emission merges transitions that share a guard and a
--- target, so the bound counts distinct (guard, target)
--- pairs.
+-- automaton: one dispatch per state, plus one split for
+-- accepting states, plus two for the shared accept exit
+-- and entry jump.
 automatonBound :: Automaton -> Int
 automatonBound auto
   | auTruncated auto = 1000000000
   | otherwise =
-      3
+      2
         + sum
-          [ sum
-              [ 3 + maybe 0 (const 1) guard
-              | (guard, _) <-
-                  Set.toList
-                    ( Set.fromList
-                        [ (trGuard tr, trTarget tr)
-                        | tr <- asiTransitions st
-                        ]
-                    )
-              ]
+          [ 1 + (if asiAccept st then 1 else 0)
           | st <- auStates auto
           ]
 
