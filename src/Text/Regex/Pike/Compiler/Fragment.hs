@@ -17,6 +17,7 @@
 -- explores at most one thread per state. Transition classes
 -- are disjoint ranges, so transition priority never affects
 -- the result.
+{-# LANGUAGE CPP #-}
 module Text.Regex.Pike.Compiler.Fragment
   ( Transition (..)
   , AutoStateInfo (..)
@@ -31,7 +32,9 @@ module Text.Regex.Pike.Compiler.Fragment
   ) where
 
 import Data.Bits (xor)
+#if !MIN_VERSION_base(4,20,0)
 import Data.List (foldl')
+#endif
 import qualified Data.IntSet as IntSet
 import qualified Data.Map.Strict as Map
 import qualified Data.Set as Set

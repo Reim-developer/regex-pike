@@ -23,6 +23,7 @@
 -- The DFA gives up (and the caller falls back to the Pike
 -- VM) when the state or transition budget is exceeded, so
 -- worst-case behaviour stays $O(mn')$.
+{-# LANGUAGE CPP #-}
 module Text.Regex.Pike.DFA
   ( DFAEnv
   , mkDFAEnv
@@ -32,7 +33,10 @@ module Text.Regex.Pike.DFA
 import Control.Monad.ST (ST)
 import Control.Monad.State.Strict (State, get, modify', runState)
 import Data.Bits (shiftL, testBit, xor, (.|.))
-import Data.List (foldl', sort)
+import Data.List (sort)
+#if !MIN_VERSION_base(4,20,0)
+import Data.List (foldl')
+#endif
 import qualified Data.IntSet as IntSet
 import qualified Data.Map.Strict as Map
 import qualified Data.Vector as V
