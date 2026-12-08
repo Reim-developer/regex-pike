@@ -44,6 +44,8 @@ data Flags = Flags
   }
   deriving (Eq, Show)
 
+-- | The flag state at pattern start: Unicode mode on,
+-- every other flag off.
 defaultFlags :: Flags
 defaultFlags =
   Flags
@@ -56,6 +58,8 @@ defaultFlags =
     , fCRLF = False
     }
 
+-- | Repetition preference: 'Greedy' prefers more
+-- iterations, 'Lazy' prefers fewer.
 data Greed = Greedy | Lazy
   deriving (Eq, Show)
 
@@ -157,6 +161,8 @@ data FragData
     FragExact ![[Word32]]
   deriving (Eq, Show)
 
+-- | The pattern abstract syntax tree produced by the
+-- parser and rewritten by the transform.
 data Ast
   = AEmpty
   | -- | Literal code point, with case-insensitive and Unicode flags.

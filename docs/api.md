@@ -522,11 +522,11 @@ Requirements and limits:
 ### Compatibility with Rust `regex`
 
 Parser coverage was audited construct-by-construct against
-Rust `regex` 1.13.2 (119 constructs). 112 constructs agree:
+Rust `regex` 1.13.2 (119 constructs). 113 constructs agree:
 both engines accept with the same meaning, or both reject
 (backreferences, lookaround, atomic groups, conditionals,
-comments). The remaining constructs are accepted here and
-rejected by Rust; each is an intentional divergence:
+comments). The remaining six constructs are accepted here
+and rejected by Rust; each is an intentional divergence:
 
 | Construct | This library | Rust `regex` 1.13.2 |
 |---|---|---|
@@ -534,6 +534,7 @@ rejected by Rust; each is an intentional divergence:
 | `\p{InBasic_Latin}`, `\p{blk=Basic_Latin}` block properties | accepted | rejected |
 | `\p{gc=L*}` value wildcards | accepted (UTS #18 RL2.6) | rejected |
 | `\p{unknown}` | accepted: resolves to Script=Unknown (UCD value Zzzz, unassigned code points) | rejected (bare form) |
+| `\Q...\E` literal quoting | accepted | rejected |
 
 ## Caseless and canonical semantics
 

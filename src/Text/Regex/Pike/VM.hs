@@ -167,8 +167,9 @@ runVM prog stream startPos endLimit mode light =
 
 -- | Like 'runVM', but also returns the number of thread
 -- steps executed, including when no match is found. The
--- step count is the machine-independent quantity bounded by
--- $2(n'+1)m$.
+-- step count is the machine-independent quantity bounded
+-- by 2(n'+1)m for a stream of n' code points and a
+-- program of m instructions.
 runVMCounted ::
   Program ->
   Stream ->

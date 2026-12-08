@@ -1086,7 +1086,7 @@ syntaxAuditTests =
 -- regex 1.13.2 (oracle-verified 2026-12-08). Fields:
 -- construct, pattern, Rust accepts, regex-pike accepts.
 -- Divergences where regex-pike accepts and Rust
--- rejects are documented in README.md: string
+-- rejects are documented in docs/api.md: string
 -- literals in classes (UTS #18 RL2.3), block
 -- properties, property value globs, literal quoting
 -- with \\Q...\\E, and the bare script value Unknown.
