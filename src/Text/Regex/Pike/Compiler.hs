@@ -676,8 +676,14 @@ emitDot dotAll crlf next = do
       exitL <- emitLabeled (EAssert AUnitBoundary)
       loopL <- freshLabel
       _ <- emitLabeled (EJmp loopL)
-      contL <- emitConsumeRanges allScalars
-      emitAt loopL (ESplit exitL contL)
+      _ <- emitConsumeRanges allScalars
+      -- The continuation branch is guarded by the
+      -- not-unit assertion: without it, a thread that
+      -- consumed past the first unit boundary survives
+      -- and the dot matches more than one canonical unit
+      -- whenever the shorter match fails later.
+      contL <- emitLabeled (EAssert ANotUnitBoundary)
+      emitAt loopL (ESplit contL exitL)
       emitConsumeRanges firstRanges
     else do
       _ <- emitLabeled (EJmp next)
