@@ -655,7 +655,7 @@ caseFoldText = fullFoldText
 -- | Split a text into extended grapheme clusters (UAX #29).
 --
 -- >>> graphemeClusters "a\x0301\&b"
--- ["a\x0301","b"]
+-- ["a\769","b"]
 graphemeClusters :: T.Text -> [T.Text]
 graphemeClusters t =
   [ T.take (e - s) (T.drop s t)

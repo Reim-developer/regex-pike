@@ -22,7 +22,6 @@ module Text.Regex.Pike.Unicode.Tables.Decode
   , decodeWordLists
   ) where
 
-import Data.List (foldl')
 import qualified Data.Text as T
 import Data.Word (Word32)
 
