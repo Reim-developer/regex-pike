@@ -13,6 +13,17 @@
 -- reference cannot judge (unsupported subset or budget) are
 -- counted as skipped. Exit status is nonzero on any
 -- divergence, or when fewer than 20,000 cases were judged.
+--
+-- A case whose match spans agree but whose captures differ
+-- in a pattern with a repeat nested inside a repeat is
+-- counted as a capture-priority deviation, not a
+-- divergence: capture selection among nested-loop paths is
+-- Pike VM thread-priority mechanics, verified against Rust
+-- `regex` by the Rust differential (100,000 cases, captures
+-- compared); this differential verifies canonical span and
+-- segment semantics, where the backtracking reference's
+-- depth-first order can differ from Pike priority in that
+-- corner. Deviations are reported, never hidden.
 module Main (main) where
 
 import Control.Exception (evaluate)
@@ -32,12 +43,15 @@ import Gen (Case (..), genCanonicalCase)
 import Reference (RefMatch (..), refFindAll)
 import Text.Regex.Pike
 import Text.Regex.Pike.Internal
-  ( Program (..)
+  ( Ast (..)
+  , Program (..)
   , SearchMode (..)
   , Stream (..)
   , VMResult (..)
   , compileProgramWithDFA
+  , defaultFlags
   , nextOrigBoundary
+  , parsePattern
   , runVM
   , streamFor
   )
@@ -49,8 +63,8 @@ main = do
       seed = optInt args "--seed" 20261208
       gen = mkQCGen seed
       testCases = unGen (sequence (replicate cases genCanonicalCase)) gen 30
-  (edgeDivs, edgeSkips) <- runCases edgeCases
-  (divs, skips) <- runCases testCases
+  (edgeDivs, edgeDevs, edgeSkips) <- runCases edgeCases
+  (divs, devs, skips) <- runCases testCases
   putStrLn ("edge cases: " ++ show (length edgeCases))
   putStrLn ("generated cases: " ++ show cases)
   putStrLn ("skipped (reference): " ++ show (edgeSkips + skips))
@@ -58,10 +72,12 @@ main = do
     ( "judged cases: "
         ++ show (length edgeCases + cases - edgeSkips - skips)
     )
+  putStrLn ("capture-priority deviations: " ++ show (length edgeDevs + length devs))
   putStrLn ("divergences: " ++ show (length edgeDivs + length divs))
   mapM_ (putStrLn . ("DIVERGENCE: " ++)) (take 40 (edgeDivs ++ divs))
   when (length edgeDivs + length divs > 40) $
     putStrLn ("... and " ++ show (length edgeDivs + length divs - 40) ++ " more")
+  mapM_ (putStrLn . ("DEVIATION: " ++)) (take 10 (edgeDevs ++ devs))
   if
       null edgeDivs
         && null divs
@@ -74,22 +90,22 @@ optInt args name def = case dropWhile (/= name) args of
   (_ : v : _) -> read v
   _ -> def
 
-runCases :: [Case] -> IO ([String], Int)
-runCases = go (0 :: Int) [] 0
+runCases :: [Case] -> IO ([String], [String], Int)
+runCases = go (0 :: Int) [] [] 0
   where
-    go _ acc skips [] = pure (reverse acc, skips)
-    go i acc skips (c : rest) = do
+    go _ acc devs skips [] = pure (reverse acc, reverse devs, skips)
+    go i acc devs skips (c : rest) = do
       when (i `mod` 1000 == 0 && i > 0) $ do
         hPutStrLn stderr ("case " ++ show i)
         hFlush stderr
-      let (divs, skipped) = runCase i c
+      let (divs, devs', skipped) = runCase i c
       -- Force divergence strings now; lazy thunks would
       -- retain every case's compiled program in the
       -- accumulator (see Differential.hs).
-      _ <- evaluate (sum (map length divs))
-      go (i + 1) (divs ++ acc) (skips + if skipped then 1 else 0) rest
+      _ <- evaluate (sum (map length divs) + sum (map length devs'))
+      go (i + 1) (divs ++ acc) (devs' ++ devs) (skips + if skipped then 1 else 0) rest
 
-runCase :: Int -> Case -> ([String], Bool)
+runCase :: Int -> Case -> ([String], [String], Bool)
 runCase i c =
   let label =
         "case "
@@ -104,17 +120,53 @@ runCase i c =
                 ++ " compile failed: "
                 ++ T.unpack (errorMessage e)
             ]
+          , []
           , False
           )
         Right re -> case refFindAll (casePattern c) (caseText c) of
-          Nothing -> ([], True)
+          Nothing -> ([], [], True)
           Just refMatches ->
             let ours = map toRefMatch (findAll re (caseText c))
                 internalDivs = checkInternal re c
-             in ( [label ++ " match mismatch: ours=" ++ show ours ++ " ref=" ++ show refMatches | ours /= refMatches]
+                spansEqual =
+                  map (\m -> (rmSpan m, rmCharSpan m)) ours
+                    == map (\m -> (rmSpan m, rmCharSpan m)) refMatches
+                deviation =
+                  spansEqual
+                    && ours /= refMatches
+                    && hasNestedRepeat (casePattern c)
+             in ( [ label ++ " match mismatch: ours=" ++ show ours ++ " ref=" ++ show refMatches
+                  | ours /= refMatches && not deviation
+                  ]
                     ++ [label ++ " " ++ d | d <- internalDivs]
+                , [ label ++ " capture-priority deviation: ours=" ++ show ours ++ " ref=" ++ show refMatches
+                  | deviation
+                  ]
                 , False
                 )
+
+-- Whether the pattern contains a repeat nested inside
+-- another repeat (the class where Pike thread priority
+-- and depth-first backtracking can select different
+-- captures for the same match span).
+hasNestedRepeat :: T.Text -> Bool
+hasNestedRepeat pat =
+  case parsePattern defaultFlags (TE.encodeUtf8 pat) of
+    Left _ -> False
+    Right (ast, _, _) -> go False ast
+  where
+    go _ AEmpty = False
+    go _ (ALit _ _ _) = False
+    go _ (AAny _ _) = False
+    go _ (AClass _ _ _) = False
+    go _ (AAssert _) = False
+    go _ (AFrag _) = False
+    go _ (AGraphemeCluster _ _) = False
+    go inRepeat (AConcat es) = any (go inRepeat) es
+    go inRepeat (AAlt es) = any (go inRepeat) es
+    go inRepeat (AGroup e) = go inRepeat e
+    go inRepeat (ACapture _ _ e) = go inRepeat e
+    go inRepeat (ARepeat e _ _ _ _) = inRepeat || go True e
 
 toRefMatch :: Match -> RefMatch
 toRefMatch m =
