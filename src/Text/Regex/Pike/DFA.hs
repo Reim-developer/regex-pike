@@ -80,12 +80,12 @@ data DFAEnv = DFAEnv
   , envFwdStates :: !(Map.Map (Int, Int) [(([Int], Bool), StateId)])
   , envFwdCount :: !Int
   , envFwdById :: !(IntMap.IntMap ([Int], Bool, Bool))
-  , envFwdCache :: !(IntMap.IntMap StateId)
+  , envFwdCache :: !(IntMap.IntMap (StateId, Bool, Bool, Bool))
   , envFwdStart :: !(IntMap.IntMap StateId)
   , envRevStates :: !(Map.Map (Int, Int) [(IntSet.IntSet, StateId)])
   , envRevCount :: !Int
   , envRevById :: !(IntMap.IntMap IntSet.IntSet)
-  , envRevCache :: !(IntMap.IntMap StateId)
+  , envRevCache :: !(IntMap.IntMap (StateId, Bool))
   , envRevStart :: !(IntMap.IntMap StateId)
   , envWork :: !Int
   }
@@ -412,7 +412,11 @@ transitionKey :: DFAEnv -> StateId -> Int -> Int -> Int
 transitionKey env (StateId sid) classIdx bits =
   (sid * VU.length (envReps env) + classIdx) * 131072 + bits
 
-fwdTransition :: StateId -> Int -> Int -> State DFAEnv (Maybe StateId)
+-- The cache value carries the target state's match
+-- observations (match pc present, matched ever, can extend)
+-- so a run step needs one lookup, not two.
+fwdTransition ::
+  StateId -> Int -> Int -> State DFAEnv (Maybe (StateId, Bool, Bool, Bool))
 fwdTransition sid classIdx bits = do
   env <- get
   let key = transitionKey env sid classIdx bits
@@ -433,14 +437,21 @@ fwdTransition sid classIdx bits = do
           case targetId of
             Nothing -> pure Nothing
             Just tid -> do
+              (tpcs, tmatched, tcanExtend) <- fwdStateById tid
+              let entry =
+                    ( tid
+                    , progMatchPc (envProg env) `elem` tpcs
+                    , tmatched
+                    , tcanExtend
+                    )
               modify'
                 ( \e ->
                     e
                       { envFwdCache =
-                          IntMap.insert key tid (envFwdCache e)
+                          IntMap.insert key entry (envFwdCache e)
                       }
                 )
-              pure (Just tid)
+              pure (Just entry)
 
 -- States are keyed by (size, hash) buckets: comparing
 -- pc lists or sets lexicographically on every lookup
@@ -551,23 +562,20 @@ fwdRun st startPos mode = do
             if progMatchPc prog `elem` pcs0
               then Just startPos
               else Nothing
-      go sid0 startPos end0
+      go candidate sid0 startPos end0
   where
-    go sid pos endSoFar
+    go candidate sid pos endSoFar
       | pos >= stLen st = pure (Just endSoFar)
       | otherwise = do
           env <- get
-          let prog = envProg env
-              candidate = candidateOf prog mode st
-              classIdx = classOf env (streamCpOrZero pos)
+          let classIdx = classOf env (streamCpOrZero pos)
               bits = ctxBitsAt (envBitMask env) st candidate (pos + 1)
           target <- fwdTransition sid classIdx bits
           case target of
             Nothing -> pure Nothing
-            Just tid -> do
-              (pcs', matched', canExtend) <- fwdStateById tid
+            Just (tid, hasMatch, matched', canExtend) -> do
               let end' =
-                    if progMatchPc prog `elem` pcs'
+                    if hasMatch
                       then Just (pos + 1)
                       else endSoFar
               -- After a match, new starts are no longer
@@ -575,7 +583,7 @@ fwdRun st startPos mode = do
               -- consuming pc remains to extend it.
               if matched' && not canExtend
                 then pure (Just end')
-                else go tid (pos + 1) end'
+                else go candidate tid (pos + 1) end'
     streamCpOrZero pos = case streamCpAt st pos of
       Just cp -> cp
       Nothing -> 0
@@ -596,7 +604,10 @@ reverseClosure _ preds ctx set0 = go (IntSet.toList set0) set0
             ]
        in go (new ++ rest) (foldr IntSet.insert acc new)
 
-revTransition :: StateId -> Int -> Int -> State DFAEnv (Maybe StateId)
+-- The cache value carries whether the target state
+-- contains pc 0, the only observation a reverse step makes.
+revTransition ::
+  StateId -> Int -> Int -> State DFAEnv (Maybe (StateId, Bool))
 revTransition sid classIdx bits = do
   env <- get
   let key = transitionKey env sid classIdx bits
@@ -619,14 +630,15 @@ revTransition sid classIdx bits = do
           case targetId of
             Nothing -> pure Nothing
             Just tid -> do
+              let entry = (tid, IntSet.member 0 targetState)
               modify'
                 ( \e ->
                     e
                       { envRevCache =
-                          IntMap.insert key tid (envRevCache e)
+                          IntMap.insert key entry (envRevCache e)
                       }
                 )
-              pure (Just tid)
+              pure (Just entry)
 
 revStateId :: IntSet.IntSet -> State DFAEnv (Maybe StateId)
 revStateId state = do
@@ -745,15 +757,14 @@ revRun st startPos end mode = do
       pure mid
   case startId of
     Nothing -> pure Nothing
-    Just rid0 -> go rid0 end Nothing
+    Just rid0 -> do
+      r0 <- revStateById rid0
+      go candidate rid0 end (IntSet.member 0 r0) Nothing
   where
-    go rid pos best = do
+    go candidate rid pos hasZero best = do
       env <- get
-      r <- revStateById rid
-      let prog = envProg env
-          candidate = candidateOf prog mode st
-          best' =
-            if candidate pos && IntSet.member 0 r
+      let best' =
+            if candidate pos && hasZero
               then Just pos
               else best
       if pos <= startPos
@@ -764,7 +775,7 @@ revRun st startPos end mode = do
           target <- revTransition rid classIdx bits
           case target of
             Nothing -> pure Nothing
-            Just tid -> go tid (pos - 1) best'
+            Just (tid, hasZero') -> go candidate tid (pos - 1) hasZero' best'
     streamCpOrZero pos = case streamCpAt st pos of
       Just cp -> cp
       Nothing -> 0
