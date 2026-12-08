@@ -645,7 +645,11 @@ emitClass info next = do
     Just auto -> Just <$> emitAutomaton auto next
     Nothing -> pure Nothing
   case (fragEntry, singlesEntry) of
-    (Just f, Just s) -> emitLabeled (ESplit f s)
+    -- Singles take priority over fragment targets: a
+    -- class atom prefers a single-code-point match, and
+    -- multi-code-point fold spans match only when no
+    -- single-code-point match leads to an overall match.
+    (Just f, Just s) -> emitLabeled (ESplit s f)
     (Just f, Nothing) -> pure f
     (Nothing, Just s) -> pure s
     (Nothing, Nothing) -> emitDead
