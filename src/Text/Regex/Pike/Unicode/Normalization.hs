@@ -107,6 +107,10 @@ reorder (c : cs)
        in sortBy (comparing cccOf) marks ++ reorder rest
 
 -- | NFD normalization of a code-point sequence.
+--
+-- Laws: NFD is idempotent, and two sequences are
+-- canonically equivalent iff their NFD forms are equal
+-- (UAX #15). Verified against NormalizationTest.
 normalizeNFD :: [Word32] -> [Word32]
 normalizeNFD = reorder . concatMap decomposeCp
 
@@ -161,6 +165,10 @@ compose (c : cs)
       | otherwise = go starter (x : marksRev) (cccOf x) xs
 
 -- | NFC normalization of a code-point sequence.
+--
+-- Laws: NFC is idempotent and canonically equivalent to
+-- its input; @normalizeNFD (normalizeNFC s) ==
+-- normalizeNFD s@. Verified against NormalizationTest.
 normalizeNFC :: [Word32] -> [Word32]
 normalizeNFC = compose . normalizeNFD
 

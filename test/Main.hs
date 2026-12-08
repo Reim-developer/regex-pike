@@ -37,6 +37,7 @@ import Text.Regex.Pike.Internal
   , cccOf
   , compileProgram
   , decomposeCp
+  , lookupName
   , compileProgramWithDFA
   , foldChar
   , fullFold
@@ -539,7 +540,19 @@ unicodeDataTests :: TestTree
 unicodeDataTests =
   testGroup
     "unicode data"
-    [ testCase "CaseFolding full mappings exhaustive" $ do
+    [ testCase "hyphen-sensitive name pairs resolve by hyphen" $ do
+        assertEqual "" [0x0F68] (lookupName "TIBETAN LETTER A")
+        assertEqual "" [0x0F60] (lookupName "TIBETAN LETTER -A")
+        assertEqual "" [0x11A50] (lookupName "SOYOMBO LETTER A")
+        assertEqual "" [0x11A7A] (lookupName "SOYOMBO LETTER -A")
+    , testCase "loose name matching ignores case and separators" $ do
+        assertEqual "" [0x41] (lookupName "latin capital letter a")
+        assertEqual "" [0x41] (lookupName "LATIN_CAPITAL_LETTER_A")
+    , testCase "computed and label names resolve" $ do
+        assertEqual "" [0xAC00] (lookupName "HANGUL SYLLABLE GA")
+        assertEqual "" [0x07] (lookupName "control-0007")
+        assertEqual "" [] (lookupName "NO SUCH NAME XYZ")
+    , testCase "CaseFolding full mappings exhaustive" $ do
         content <- readFile "data/ucd/CaseFolding.txt"
         let entries = parseCaseFolding content
             failures =

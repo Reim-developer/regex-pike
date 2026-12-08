@@ -50,6 +50,7 @@ module Text.Regex.Pike.Internal
   , normalizeNFKC
   , foldChar
   , fullFold
+  , lookupName
   , graphemeBoundaries
   , wordBoundaries
   , sentenceBoundaries
@@ -96,6 +97,7 @@ import Text.Regex.Pike.Compiler.Fragment
   )
 import Text.Regex.Pike.Transform (seqSegments)
 import Text.Regex.Pike.Unicode.Folding (foldChar, fullFold)
+import Text.Regex.Pike.Unicode.Names (lookupName)
 import Text.Regex.Pike.Unicode.Normalization
   ( Pipeline (..)
   , cccOf

@@ -1,5 +1,36 @@
 # Changelog
 
+## 0.2.0 — 2026-12-08
+
+- UAX #21 caseless matching with full case folding
+  (`optFullCaseFolding`, default on): `(?i)strasse` matches
+  `straße`, `(?i)ß` matches `ss`. Character classes match
+  multi-code-point segments only through positive members;
+  single-code-point matches take priority within a class
+  atom. Turkic mappings are not applied.
+- Canonical-equivalence-insensitive matching
+  (`optCanonicalEquivalence`, default on): pattern and text
+  match up to canonical equivalence with exact span mapping
+  to the original text. Match boundaries align to canonical
+  boundaries; capture boundaries align to original
+  boundaries; atoms consume canonical-order segment
+  prefixes.
+- Grapheme-cluster mode (`optGraphemeClusters`): matches
+  begin and end on extended grapheme cluster boundaries and
+  dot matches one cluster.
+- DFA search layer with Pike VM fallback; matching
+  semantics are unchanged with the DFA on or off.
+- New functions `caseFoldText` and `graphemeClusters`;
+  new options `optFullCaseFolding`,
+  `optCanonicalEquivalence`, `optGraphemeClusters`.
+- Bracket POSIX classes (`[[:alpha:]]` and kin) use ASCII
+  definitions in every mode, matching RE2 and Rust `regex`.
+- Repetition bound raised from 1000 to 1000000; default
+  program-size cap raised to 1000000 instructions.
+- Benchmarks migrated to criterion; performance.md
+  regenerated from criterion output.
+- API reference moved to docs/api.md; README formalized.
+
 ## 0.1.0 — 2026-12-08
 
 Initial release.

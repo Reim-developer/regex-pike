@@ -51,6 +51,12 @@ fullFoldTable :: Map.Map Word32 [Word32]
 fullFoldTable = Map.fromList fullFoldList
 
 -- | Unicode simple case folding (status C and S mappings).
+--
+-- Laws: folding is idempotent (@foldChar (foldChar c) ==
+-- foldChar c@) and its fibers are exactly the simple
+-- caseless equivalence classes: @foldChar a == foldChar b@
+-- iff @a@ and @b@ are caselessly equal under simple folding.
+-- Both are property-tested.
 foldChar :: Word32 -> Word32
 foldChar cp = Map.findWithDefault cp cp foldTable
 
@@ -96,7 +102,13 @@ foldCloseAscii rs =
       | otherwise = c - 32
 
 -- | Full case folding of one code point (status C and F
--- mappings). The result has length 1 to 3.
+-- mappings).
+--
+-- Laws: full folding is idempotent as a text function
+-- (@fullFoldText (fullFoldText t) == fullFoldText t@), and
+-- two code points are caselessly equal under UAX #21 iff
+-- their full foldings are canonically equivalent. The
+-- expansion is at most three code points.
 fullFold :: Word32 -> [Word32]
 fullFold cp = Map.findWithDefault [cp] cp fullFoldTable
 
