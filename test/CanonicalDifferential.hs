@@ -1,0 +1,282 @@
+{-# LANGUAGE OverloadedStrings #-}
+
+-- | Canonical-equivalence differential against the
+-- independent reference matcher in "Reference".
+--
+-- Usage: differential-canonical [--cases N] [--seed S]
+--
+-- Patterns compile with the default options (canonical
+-- equivalence and full case folding on). Each case compares
+-- match spans and all capture spans in byte and code-point
+-- offsets, and checks DFA-on against DFA-off internally. A
+-- fixed list of canonical edge cases runs first. Cases the
+-- reference cannot judge (unsupported subset or budget) are
+-- counted as skipped and must stay at zero for the
+-- generated subset. Exit status is nonzero on any
+-- divergence or skip.
+module Main (main) where
+
+import Control.Monad (when)
+import qualified Data.ByteString as BS
+import qualified Data.IntSet as IntSet
+import qualified Data.Text as T
+import qualified Data.Text.Encoding as TE
+import qualified Data.Vector as V
+import System.Environment (getArgs)
+import System.Exit (exitFailure, exitSuccess)
+import Test.QuickCheck.Gen (unGen)
+import Test.QuickCheck.Random (mkQCGen)
+
+import Gen (Case (..), genCanonicalCase)
+import Reference (RefMatch (..), refFindAll)
+import Text.Regex.Pike
+import Text.Regex.Pike.Internal
+  ( Program (..)
+  , SearchMode (..)
+  , Stream (..)
+  , VMResult (..)
+  , compileProgramWithDFA
+  , nextOrigBoundary
+  , runVM
+  , streamFor
+  )
+
+main :: IO ()
+main = do
+  args <- getArgs
+  let cases = optInt args "--cases" 20000
+      seed = optInt args "--seed" 20261208
+      gen = mkQCGen seed
+      testCases = unGen (sequence (replicate cases genCanonicalCase)) gen 30
+      (edgeDivs, edgeSkips) = runCases edgeCases
+      (divs, skips) = runCases testCases
+  putStrLn ("edge cases: " ++ show (length edgeCases))
+  putStrLn ("generated cases: " ++ show cases)
+  putStrLn ("skipped (reference): " ++ show (edgeSkips + skips))
+  putStrLn ("divergences: " ++ show (length edgeDivs + length divs))
+  mapM_ (putStrLn . ("DIVERGENCE: " ++)) (take 40 (edgeDivs ++ divs))
+  when (length edgeDivs + length divs > 40) $
+    putStrLn ("... and " ++ show (length edgeDivs + length divs - 40) ++ " more")
+  if null edgeDivs && null divs && edgeSkips + skips == 0
+    then exitSuccess
+    else exitFailure
+
+optInt :: [String] -> String -> Int -> Int
+optInt args name def = case dropWhile (/= name) args of
+  (_ : v : _) -> read v
+  _ -> def
+
+runCases :: [Case] -> ([String], Int)
+runCases = go (0 :: Int) [] 0
+  where
+    go _ acc skips [] = (reverse acc, skips)
+    go i acc skips (c : rest) =
+      let (divs, skipped) = runCase i c
+       in go (i + 1) (divs ++ acc) (skips + if skipped then 1 else 0) rest
+
+runCase :: Int -> Case -> ([String], Bool)
+runCase i c =
+  let label =
+        "case "
+          ++ show i
+          ++ " pattern="
+          ++ show (casePattern c)
+          ++ " text="
+          ++ show (caseText c)
+   in case compile (casePattern c) of
+        Left e ->
+          ( [ label
+                ++ " compile failed: "
+                ++ T.unpack (errorMessage e)
+            ]
+          , False
+          )
+        Right re -> case refFindAll (casePattern c) (caseText c) of
+          Nothing -> ([], True)
+          Just refMatches ->
+            let ours = map toRefMatch (findAll re (caseText c))
+                internalDivs = checkInternal re c
+             in ( [label ++ " match mismatch: ours=" ++ show ours ++ " ref=" ++ show refMatches | ours /= refMatches]
+                    ++ [label ++ " " ++ d | d <- internalDivs]
+                , False
+                )
+
+toRefMatch :: Match -> RefMatch
+toRefMatch m =
+  RefMatch
+    { rmSpan = (spanStart (matchSpan m), spanEnd (matchSpan m))
+    , rmCharSpan = matchCharSpan m
+    , rmCaptures =
+        [ (\(Span s e) -> (s, e)) <$> g
+        | g <- V.toList (matchGroups m)
+        ]
+    , rmCharCaptures = V.toList (matchCharGroups m)
+    }
+
+checkInternal :: Regex -> Case -> [String]
+checkInternal re c =
+  case compileProgramWithDFA False defaultOptions (casePattern c) of
+    Left _ -> ["internal compile failed"]
+    Right prog ->
+      let bytes = TE.encodeUtf8 (caseText c)
+          viaApi = map toRefMatch (findAll re (caseText c))
+          dfaOff = directFindAll prog bytes (modeFor prog)
+       in ["DFA divergence" | dfaOff /= viaApi]
+
+modeFor :: Program -> SearchMode
+modeFor prog
+  | progAnchored prog = Anchored
+  | not (null firstSet) =
+      Prefiltered (IntSet.fromList (map fromIntegral firstSet)) prefixes
+  | otherwise = Unanchored
+  where
+    prefixes = progPrefixes prog
+    firstSet
+      | not (null (progFirstCps prog)) = progFirstCps prog
+      | otherwise = [c | (c : _) <- prefixes]
+
+directFindAll :: Program -> BS.ByteString -> SearchMode -> [RefMatch]
+directFindAll prog bytes mode = go 0 Nothing
+  where
+    stream = streamFor prog bytes
+    go pos lastEnd =
+      case runVM prog stream pos (stLen stream) mode False of
+        Nothing -> []
+        Just res ->
+          let m =
+                RefMatch
+                  { rmSpan = wholeOf (vmrByteCaps res)
+                  , rmCharSpan = wholeOf (vmrCharCaps res)
+                  , rmCaptures = pairs (vmrByteCaps res)
+                  , rmCharCaptures = pairs (vmrCharCaps res)
+                  }
+              s = headOr0 (vmrStreamCaps res)
+              e = headOr0 (drop 1 (vmrStreamCaps res))
+              advance le
+                | e >= stLen stream = []
+                | otherwise = go (nextOrigBoundary stream e) le
+           in if s == e && lastEnd == Just e
+                then advance lastEnd
+                else
+                  m :
+                    if s == e
+                      then advance (Just e)
+                      else go e (Just e)
+    headOr0 (x : _) = x
+    headOr0 [] = 0
+    wholeOf caps = case pairs caps of
+      (Just p : _) -> p
+      _ -> (0, 0)
+    pairs xs =
+      [ if s >= 0 && e >= 0 then Just (s, e) else Nothing
+      | i <- [0 .. length xs `div` 2 - 1]
+      , let s = xs !! (2 * i)
+      , let e = xs !! (2 * i + 1)
+      ]
+
+-- | Fixed canonical edge cases: precomposed/decomposed
+-- equivalence, mark reordering, Hangul composition,
+-- segment atomicity, and capture alignment.
+edgeCases :: [Case]
+edgeCases =
+  [ Case "é" "é"
+  , Case "é" "é"
+  , Case "é" "é"
+  , Case "e" "é"
+  , Case "e" "é"
+  , Case "é" "é"
+  , Case "́" "é"
+  , Case "́" "́"
+  , Case "e[́]" "é"
+  , Case "[e]" "é"
+  , Case "[e]" "é"
+  , Case "[é]" "é"
+  , Case "[é]" "é"
+  , Case "e." "é"
+  , Case "e." "é"
+  , Case "." "é"
+  , Case "." "é"
+  , Case ".." "é"
+  , Case ".." "éx"
+  , Case "(e)(́)" "é"
+  , Case "(e)(́)" "é"
+  , Case "(é)" "é"
+  , Case "(é)" "é"
+  , Case "가" "가"
+  , Case "가" "가"
+  , Case "ᄀ" "가"
+  , Case "ᄀ" "가"
+  , Case "ᅡ" "가"
+  , Case "ᄀ[ᅡ]" "가"
+  , Case "[가]" "가"
+  , Case "[ᄀ]" "가"
+  , Case "각" "각"
+  , Case "각" "각"
+  , Case "ộ" "ộ"
+  , Case "ộ" "ộ"
+  , Case "ộ" "ộ"
+  , Case "ộ" "ộ"
+  , Case "ọ" "ộ"
+  , Case "o" "ộ"
+  , Case "o." "ộ"
+  , Case "o.." "ộ"
+  , Case "[ộ]" "ộ"
+  , Case "Å" "Å"
+  , Case "Å" "Å"
+  , Case "Å" "Å"
+  , Case "Å" "Å"
+  , Case "Ω" "Ω"
+  , Case "Ω" "Ω"
+  , Case "µ" "μ"
+  , Case "μ" "µ"
+  , Case "q́" "q́"
+  , Case "q" "q́"
+  , Case "[q́]" "q́"
+  , Case "é+" "éé"
+  , Case "(é)+" "éé"
+  , Case "é*" "éé"
+  , Case "é+?" "éé"
+  , Case "(é|e)+" "éé"
+  , Case "(e|é)+" "é"
+  , Case "xéy" "xéy"
+  , Case "xéy" "xéy"
+  , Case "éé" "éé"
+  , Case "éé" "éé"
+  , Case "(?i)É" "é"
+  , Case "(?i)é" "É"
+  , Case "(?i)[É]" "é"
+  , Case "(?i)ß" "ss"
+  , Case "(?i)ss" "ß"
+  , Case "ß" "ß"
+  , Case "[ß]" "ß"
+  , Case "ﬀ" "ﬀ"
+  , Case "(?i)ﬀ" "ff"
+  , Case "e{2}" "ée"
+  , Case "(é){2}" "éé"
+  , Case "e{2}" "éé"
+  , Case "é{2}" "éé"
+  , Case "(?:é)+" "éé"
+  , Case "é|e" "é"
+  , Case "e|é" "é"
+  , Case "é|e" "é"
+  , Case "(é)(é)" "éé"
+  , Case "(é)+" "éé"
+  , Case "á" "á"
+  , Case "á" "á"
+  , Case "ñ" "ñ"
+  , Case "ñ" "ñ"
+  , Case "ü" "ü"
+  , Case "ő" "ő"
+  , Case "ç" "ç"
+  , Case "ç" "ç"
+  , Case "[ç]" "ç"
+  , Case "ế" "ế"
+  , Case "ế" "ế"
+  , Case "é̂" "ế"
+  , Case "x*" "é"
+  , Case "x*" "é"
+  , Case "é?" "e"
+  , Case "é?" "é"
+  , Case "(é|)" "é"
+  , Case "(|é)" "é"
+  ]

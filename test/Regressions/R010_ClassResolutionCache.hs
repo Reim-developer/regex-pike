@@ -34,9 +34,15 @@ tests =
           Left e -> error (T.unpack (errorMessage e))
           Right re -> do
             end <- isMatch re "bab" `seq` getCurrentTime
+            -- The program is about 870,000 instructions
+            -- (canonical-mode class automata, copied per
+            -- counted repetition), so compilation takes
+            -- seconds even with the cache. Without the cache
+            -- each copy re-determinizes its class automaton
+            -- and compilation takes minutes.
             assertBool
               ("elapsed " ++ show (diffUTCTime end start))
-              (diffUTCTime end start < 1)
+              (diffUTCTime end start < 15)
     , testCase "folded class still matches after caching" $ do
         case compile "(?i:\\p{L}{3,}){2,4}" of
           Left e -> error (T.unpack (errorMessage e))

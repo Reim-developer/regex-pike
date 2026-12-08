@@ -24,11 +24,14 @@ import Test.Tasty.HUnit (assertBool, assertEqual, testCase)
 import Text.Regex.Pike
 import Text.Regex.Pike.Internal
   ( SearchMode (..)
+  , Stream (..)
   , VMResult (..)
   , compileProgram
   , programSize
   , runVM
+  , streamFor
   )
+import qualified Data.IntSet as IntSet
 
 tests :: TestTree
 tests =
@@ -40,9 +43,10 @@ tests =
           Right prog -> do
             let txt = T.replicate 10000 "a" <> "b"
                 bytes = TE.encodeUtf8 txt
+                stream = streamFor prog bytes
                 bound = 2 * (BS.length bytes + 1) * programSize prog
-                mode = Prefiltered [97] ["a"]
-            case runVM prog bytes 0 0 mode False of
+                mode = Prefiltered (IntSet.singleton 97) [[97]]
+            case runVM prog stream 0 (stLen stream) mode False of
               Just res ->
                 assertBool
                   ("steps " ++ show (vmrSteps res))
