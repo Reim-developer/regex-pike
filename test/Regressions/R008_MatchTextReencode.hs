@@ -13,6 +13,11 @@
 -- Fix: the UTF-8 encoding is computed once per search and
 -- carried in the Match (matchInputBytes); slicing operates
 -- on those bytes.
+--
+-- The time bound separates the two complexity classes, not
+-- machine speeds: the bug measured ~13 s on this input,
+-- the fix ~2 s on an unloaded machine. The bound is 6 s so
+-- shared CI runners do not flake on load.
 module Regressions.R008_MatchTextReencode (tests) where
 
 import qualified Data.Text as T
@@ -37,7 +42,7 @@ tests =
             assertEqual "" (100000 * 10) total
             assertBool
               ("elapsed " ++ show (diffUTCTime end start))
-              (diffUTCTime end start < 3)
+              (diffUTCTime end start < 6)
     , testCase "groupText slices from carried bytes" $ do
         case compile "(\\w+)@(\\w+)" of
           Left e -> error (show e)
