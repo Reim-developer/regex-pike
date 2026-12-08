@@ -11,29 +11,26 @@ module Text.Regex.Pike.AST
   , AssertKind (..)
   , ClassExpr (..)
   , Ast (..)
+  , FragData (..)
+  , FragSegment (..)
+  , FoldMode (..)
   , normalizeRepetitions
   , astSize
   , largestRepeatSpan
   , nullable
   , anchoredAst
   , exactLiteral
-  , literalPrefixes
-  , firstBytes
+  , streamPrefixes
+  , firstCps
   ) where
 
-import qualified Data.ByteString as BS
 import qualified Data.Text as T
-import Data.Word (Word32, Word8)
+import Data.Word (Word32)
 
 import Text.Regex.Pike.Error (Span (..))
-import Text.Regex.Pike.Unicode
-  ( Ranges
-  , foldClose
-  , foldCloseAscii
-  , foldOrbit
-  , intersectRanges
-  )
-import Text.Regex.Pike.Utf8 (encodeCp)
+import Text.Regex.Pike.Unicode.Folding (foldOrbit)
+import Text.Regex.Pike.Unicode.Normalization (decomposeCp)
+import Text.Regex.Pike.Unicode.Ranges (Ranges)
 
 -- | Pattern flags: @i@, @m@, @s@, @x@, @U@, @u@, @R@.
 data Flags = Flags
@@ -64,6 +61,12 @@ data Greed = Greedy | Lazy
 
 -- | Zero-width assertions. The boolean payloads are the CRLF mode
 -- for line assertions and the Unicode mode for word assertions.
+-- The boundary assertions over stream positions
+-- ('AOrigBoundary', 'AGraphemeBoundary', 'AWordBoundaryUax',
+-- 'ASentenceBoundary') are evaluated against the boundary
+-- arrays of the input stream; 'AOrigBoundary' and
+-- 'ANotOrigBoundary' are internal (emitted by the compiler for
+-- fragment boundaries, never parsed).
 data AssertKind
   = AStartText
   | AEndText
@@ -75,7 +78,33 @@ data AssertKind
   | AWordEnd !Bool
   | AWordStartHalf !Bool
   | AWordEndHalf !Bool
-  deriving (Eq, Show)
+  | -- | At an original code-point boundary of the stream.
+    AOrigBoundary
+  | -- | Inside the decomposition of one original code point.
+    ANotOrigBoundary
+  | -- | At a canonical boundary: the stream position does not
+    -- split a starter from its combining marks (the next
+    -- stream code point is a starter, or the position is at
+    -- an edge of the stream). Match and capture boundaries
+    -- in canonical mode align to canonical boundaries.
+    ACanonicalBoundary
+  | ANotCanonicalBoundary
+  | -- | At a canonical unit boundary: a canonical boundary
+    -- that does not split a Hangul jamo sequence (L+V or
+    -- LV+T). The dot in canonical mode consumes one
+    -- canonical unit.
+    AUnitBoundary
+  | ANotUnitBoundary
+  | -- | At an extended grapheme cluster boundary (@\\b{g}@).
+    AGraphemeBoundary
+  | ANotGraphemeBoundary
+  | -- | At a UAX #29 default word boundary (@\\b{w}@).
+    AWordBoundaryUax
+  | ANotWordBoundaryUax
+  | -- | At a UAX #29 default sentence boundary (@\\b{s}@).
+    ASentenceBoundary
+  | ANotSentenceBoundary
+  deriving (Eq, Ord, Show)
 
 -- | Character-class expressions. Set operations are resolved to
 -- ranges by the compiler.
@@ -86,9 +115,47 @@ data ClassExpr
   | CEDiff !ClassExpr !ClassExpr
   | CESymDiff !ClassExpr !ClassExpr
   | CENeg !ClassExpr
-  | CEProperty !T.Text
+  | CEProperty !T.Text !Span
   | CEPosix !T.Text !Bool
+  | -- | A literal string item (@\\q{...}@), matched as a unit.
+    CEString ![Word32] !Span
   deriving (Eq, Ord, Show)
+
+-- | How a fragment's code points are matched against the
+-- stream.
+data FoldMode
+  = -- | Exact code-point equality (decomposed alphabet).
+    FoldNone
+  | -- | Simple case folding: a stream code point matches a
+    -- pattern code point when their simple folds agree.
+    FoldSimple
+  | -- | Full case folding: stream code points are matched by
+    -- feeding their full fold sequences into the segment
+    -- automaton (UAX #21 composition boundaries).
+    FoldFull
+  deriving (Eq, Show)
+
+-- | One normalization segment of a fragment: an optional
+-- starter and its combining marks in canonical order.
+data FragSegment = FragSegment
+  { fragStarter :: !(Maybe Word32)
+  , fragMarks :: ![Word32]
+  }
+  deriving (Eq, Show)
+
+-- | A transformed literal run (see
+-- "Text.Regex.Pike.Transform").
+data FragData
+  = -- | Segment automata over the stream alphabet. The boolean
+    -- is 'True' when segment marks must be consumed in the
+    -- given order (canonical equivalence off); 'False' when
+    -- marks match as a multiset in any order.
+    FragSegments ![FragSegment] !FoldMode !Bool
+  | -- | Exact original code points (non-Unicode mode): each
+    -- position lists the acceptable original code points
+    -- (ASCII case orbit when case-insensitive).
+    FragExact ![[Word32]]
+  deriving (Eq, Show)
 
 data Ast
   = AEmpty
@@ -105,6 +172,13 @@ data Ast
     ARepeat !Ast !Int !(Maybe Int) !Greed !Span
   | ACapture !Int !(Maybe T.Text) !Ast
   | AAssert !AssertKind
+  | -- | Transformed literal run.
+    AFrag !FragData
+  | -- | Non-capturing group (from @\\N{...}@ sequences).
+    AGroup !Ast
+  | -- | Extended grapheme cluster (@\\X@), with dot-all and
+    -- CRLF flags restricting the cluster's first code point.
+    AGraphemeCluster !Bool !Bool
   deriving (Eq, Show)
 
 -- | Normalize repetitions and report the capture-group indices
@@ -129,6 +203,11 @@ normalizeRepetitions = go
     go (ACapture i name e) =
       let (e', live) = go e
        in (ACapture i name e', i : live)
+    go (AGroup e) =
+      let (e', live) = go e
+       in (AGroup e', live)
+    go (AFrag fd) = (AFrag fd, [])
+    go (AGraphemeCluster d c) = (AGraphemeCluster d c, [])
     go (AConcat es) =
       let (es', lives) = unzip (map go es)
        in (AConcat es', concat lives)
@@ -158,6 +237,9 @@ maximumLen (AAny _ _) = Just 1
 maximumLen (AClass _ _ _) = Just 1
 maximumLen (AAssert _) = Just 0
 maximumLen (ACapture _ _ e) = maximumLen e
+maximumLen (AGroup e) = maximumLen e
+maximumLen (AFrag _) = Nothing
+maximumLen (AGraphemeCluster _ _) = Nothing
 maximumLen (AConcat es) = sum <$> traverse maximumLen es
 maximumLen (AAlt es) =
   case traverse maximumLen es of
@@ -170,9 +252,18 @@ maximumLen (ARepeat e _ mx _ _) =
     Just m -> (* m) <$> mx
     Nothing -> Nothing
 
--- | Estimated instruction count, saturated at @cap + 1@.
-astSize :: Int -> Ast -> Int
-astSize cap = go
+-- | Estimated instruction count, saturated at @cap + 1@. The
+-- first argument bounds the instruction count of a class atom
+-- from its resolved ranges, and the second bounds a fragment
+-- automaton; both are computed by the compiler, which
+-- resolves classes and builds automata before estimating.
+astSize ::
+  (ClassExpr -> Bool -> Bool -> Int) ->
+  (FragData -> Int) ->
+  Int ->
+  Ast ->
+  Int
+astSize classSize fragBound cap = go
   where
     sat = cap + 1
     add a b = min sat (a + b)
@@ -182,32 +273,47 @@ astSize cap = go
       | otherwise = min sat (a * b)
     go AEmpty = 0
     go (ALit _ _ _) = 1
-    go (AAny _ _) = 1
-    go (AClass _ _ _) = 1
+    go (AAny _ _) = 8
+    go (AClass expr ci uni) = classSize expr ci uni
     go (AAssert _) = 1
-    go (ACapture _ _ e) = add 2 (go e)
+    go (AFrag fd) = fragBound fd
+    go (AGroup e) = go e
+    go (AGraphemeCluster _ _) = 24
+    go (ACapture _ _ e) = add 6 (go e)
     go (AConcat es) = foldl add 0 (map go es)
     go (AAlt es) =
       add (foldl add 0 (map go es)) (2 * max 0 (length es - 1))
     go (ARepeat e n mx _ _) =
       let s = go e
        in case mx of
-            Nothing -> add (mul s n) (add s 1)
+            -- {n,} emits n copies whose last copy loops
+            -- (one loop split); {0,} is a star (entry and
+            -- loop splits around one copy).
+            Nothing
+              | n == 0 -> add s 2
+              | otherwise -> add (mul s n) 1
             Just m -> add (mul s n) (mul (add s 1) (m - n))
 
 -- | Span of the repetition contributing the largest estimated size.
-largestRepeatSpan :: Int -> Ast -> Maybe Span
-largestRepeatSpan cap ast =
+largestRepeatSpan ::
+  (ClassExpr -> Bool -> Bool -> Int) ->
+  (FragData -> Int) ->
+  Int ->
+  Ast ->
+  Maybe Span
+largestRepeatSpan classSize fragBound cap ast =
   case candidates of
     [] -> Nothing
     _ -> Just (snd (maximum candidates))
   where
     candidates = collect ast
     collect (ARepeat e _ _ _ sp) =
-      (astSize cap (ARepeat e 0 Nothing Greedy sp), sp) : collect e
+      (astSize classSize fragBound cap (ARepeat e 0 Nothing Greedy sp), sp)
+        : collect e
     collect (AConcat es) = concatMap collect es
     collect (AAlt es) = concatMap collect es
     collect (ACapture _ _ e) = collect e
+    collect (AGroup e) = collect e
     collect _ = []
 
 -- | Whether the pattern can match the empty string.
@@ -218,6 +324,9 @@ nullable (AAny _ _) = False
 nullable (AClass _ _ _) = False
 nullable (AAssert _) = True
 nullable (ACapture _ _ e) = nullable e
+nullable (AGroup e) = nullable e
+nullable (AFrag _) = False
+nullable (AGraphemeCluster _ _) = False
 nullable (AConcat es) = all nullable es
 nullable (AAlt es) = any nullable es
 nullable (ARepeat e n _ _ _) = n == 0 || nullable e
@@ -226,180 +335,178 @@ nullable (ARepeat e n _ _ _) = n == 0 || nullable e
 anchoredAst :: Ast -> Bool
 anchoredAst (AAssert AStartText) = True
 anchoredAst (ACapture _ _ e) = anchoredAst e
+anchoredAst (AGroup e) = anchoredAst e
 anchoredAst (AConcat (e : _)) = anchoredAst e
 anchoredAst (AConcat []) = False
 anchoredAst (AAlt es) = not (null es) && all anchoredAst es
 anchoredAst (ARepeat e n _ _ _) = n >= 1 && anchoredAst e
 anchoredAst _ = False
 
--- | The single string matched by the pattern, when there is one.
-exactLiteral :: Ast -> Maybe BS.ByteString
-exactLiteral AEmpty = Just BS.empty
-exactLiteral (ALit c False _) = Just (encodeCp c)
-exactLiteral (ALit _ True _) = Nothing
-exactLiteral (AAssert _) = Just BS.empty
-exactLiteral (ACapture _ _ e) = exactLiteral e
-exactLiteral (AConcat es) = BS.concat <$> traverse exactLiteral es
-exactLiteral (AAlt [e]) = exactLiteral e
-exactLiteral (AAlt es) =
-  case traverse exactLiteral es of
+-- | The single stream code-point sequence matched by the
+-- pattern, when there is one. The boolean selects the
+-- canonical (decomposed) stream alphabet. Assertions are
+-- ignored: the result is used for prefix computation, where
+-- a zero-width prefix is sound.
+exactLiteral :: Bool -> Ast -> Maybe [Word32]
+exactLiteral _ AEmpty = Just []
+exactLiteral canonical (ALit c False _) =
+  Just (if canonical then decomposeCp c else [c])
+exactLiteral _ (ALit _ True _) = Nothing
+exactLiteral _ (AAssert _) = Just []
+exactLiteral canonical (ACapture _ _ e) = exactLiteral canonical e
+exactLiteral canonical (AGroup e) = exactLiteral canonical e
+exactLiteral canonical (AConcat es) =
+  concat <$> traverse (exactLiteral canonical) es
+exactLiteral canonical (AAlt [e]) = exactLiteral canonical e
+exactLiteral canonical (AAlt es) =
+  case traverse (exactLiteral canonical) es of
     Just (x : xs) | all (== x) xs -> Just x
     _ -> Nothing
-exactLiteral (ARepeat e n (Just m) _ _)
-  | n == m = BS.concat . replicate n <$> exactLiteral e
-exactLiteral _ = Nothing
+exactLiteral canonical (ARepeat e n (Just m) _ _)
+  | n == m = concat . replicate n <$> exactLiteral canonical e
+exactLiteral canonical (AFrag fd) = fragExactLiteral canonical fd
+exactLiteral _ _ = Nothing
 
--- | Exact literal prefixes: every match begins with one of the
--- returned byte strings. 'Nothing' when no usable prefix exists.
--- Prefixes are truncated to 32 bytes; truncation preserves the
+fragExactLiteral :: Bool -> FragData -> Maybe [Word32]
+fragExactLiteral _ (FragSegments segments FoldNone _)
+  | all markless segments =
+      Just [s | FragSegment (Just s) _ <- segments]
+  where
+    markless (FragSegment (Just _) []) = True
+    markless _ = False
+fragExactLiteral canonical (FragExact positions) =
+  concatMap seqOf <$> mapM singleton positions
+  where
+    singleton [c] = Just c
+    singleton _ = Nothing
+    seqOf c = if canonical then decomposeCp c else [c]
+fragExactLiteral _ _ = Nothing
+
+-- | Exact literal prefixes over stream code points: every
+-- match begins with one of the returned sequences. The empty
+-- list means no usable prefix set exists. Prefixes are
+-- truncated to 32 code points; truncation preserves the
 -- prefix property.
-literalPrefixes :: Ast -> Maybe [BS.ByteString]
-literalPrefixes ast
-  | nullable ast = Nothing
-  | otherwise =
-      case prefixesOf ast of
-        Just ps ->
-          let ps' = filter (not . BS.null) (map (BS.take 32) ps)
-           in if null ps' || length ps' > 64 then Nothing else Just ps'
-        Nothing -> Nothing
+streamPrefixes :: Bool -> Ast -> [[Word32]]
+streamPrefixes canonical ast
+  | nullable ast = []
+  | otherwise = case prefixesOf canonical ast of
+      Just ps ->
+        let ps' = dedup (filter (not . null) (map (take 32) ps))
+         in if null ps' || length ps' > 64 then [] else ps'
+      Nothing -> []
 
-prefixesOf :: Ast -> Maybe [BS.ByteString]
-prefixesOf (ALit c ci uni)
-  | ci && uni = Just (map encodeCp (foldOrbit c))
-  | ci = Just (map encodeCp (asciiOrbit c))
-  | otherwise = Just [encodeCp c]
-prefixesOf (ACapture _ _ e) = prefixesOf e
-prefixesOf (AAssert _) = Just [BS.empty]
-prefixesOf AEmpty = Just [BS.empty]
-prefixesOf (AConcat es) = concatPrefixes [BS.empty] es
-prefixesOf (AAlt es) = do
-  pss <- traverse prefixesOf es
+prefixesOf :: Bool -> Ast -> Maybe [[Word32]]
+prefixesOf canonical (AFrag fd) = fragPrefixes canonical fd
+prefixesOf _ (AAssert _) = Just [[]]
+prefixesOf _ AEmpty = Just [[]]
+prefixesOf canonical (ACapture _ _ e) = prefixesOf canonical e
+prefixesOf canonical (AGroup e) = prefixesOf canonical e
+prefixesOf canonical (AConcat es) = concatPrefixes canonical [[]] es
+prefixesOf canonical (AAlt es) = do
+  pss <- traverse (prefixesOf canonical) es
   let ps = concat pss
   if length ps > 64
     then case commonPrefix ps of
-      Just p | not (BS.null p) -> Just [p]
+      Just p | not (null p) -> Just [p]
       _ -> Nothing
     else Just ps
-prefixesOf (ARepeat e n _ _ _)
-  | n >= 1 = prefixesOf e
+prefixesOf canonical (ARepeat e n _ _ _)
+  | n >= 1 = prefixesOf canonical e
   | otherwise = Nothing
-prefixesOf _ = Nothing
+prefixesOf _ _ = Nothing
 
-concatPrefixes :: [BS.ByteString] -> [Ast] -> Maybe [BS.ByteString]
-concatPrefixes acc [] = Just acc
-concatPrefixes acc (e : es) =
-  case exactLiteral e of
-    Just bs -> concatPrefixes (map (<> bs) acc) es
-    Nothing ->
-      case prefixesOf e of
-        Just ps ->
-          let extended = [a <> p | a <- acc, p <- ps]
-           in if nullable e
-                then do
-                  rest <- concatPrefixes acc es
-                  Just (extended ++ rest)
-                else Just extended
-        Nothing -> Nothing
+fragPrefixes :: Bool -> FragData -> Maybe [[Word32]]
+fragPrefixes _ (FragSegments segments FoldNone _) = case segments of
+  [] -> Just [[]]
+  (FragSegment (Just s) _ : _)
+    | all markless segments ->
+        Just [[s' | FragSegment (Just s') _ <- segments]]
+    | otherwise -> Just [[s]]
+  _ -> Nothing
+  where
+    markless (FragSegment (Just _) []) = True
+    markless _ = False
+fragPrefixes _ (FragSegments segments FoldSimple _) = case segments of
+  [] -> Just [[]]
+  (FragSegment (Just s) _ : _) -> Just (map (: []) (foldOrbit s))
+  (FragSegment Nothing marks : _) ->
+    Just (map (: []) (dedup (concatMap foldOrbit marks)))
+fragPrefixes _ (FragSegments _ FoldFull _) = Nothing
+fragPrefixes canonical (FragExact positions) =
+  foldl extend (Just [[]]) positions
+  where
+    extend acc alts = do
+      ps <- acc
+      let extended = [p ++ seqOf alt | p <- ps, alt <- alts]
+      if length extended > 64 then Nothing else Just extended
+    seqOf c = if canonical then decomposeCp c else [c]
 
-commonPrefix :: [BS.ByteString] -> Maybe BS.ByteString
+concatPrefixes ::
+  Bool -> [[Word32]] -> [Ast] -> Maybe [[Word32]]
+concatPrefixes _ acc [] = Just acc
+concatPrefixes canonical acc (e : es) =
+  case exactLiteral canonical e of
+    Just seq' -> concatPrefixes canonical (map (++ seq') acc) es
+    Nothing -> case prefixesOf canonical e of
+      Just ps ->
+        let extended = [a ++ p | a <- acc, p <- ps]
+         in if length extended > 64
+              then Nothing
+              else
+                if nullable e
+                  then do
+                    rest <- concatPrefixes canonical acc es
+                    Just (extended ++ rest)
+                  else Just extended
+      Nothing -> Nothing
+
+commonPrefix :: [[Word32]] -> Maybe [Word32]
 commonPrefix [] = Nothing
 commonPrefix (p : ps) = Just (foldl common p ps)
   where
-    common a b =
-      BS.pack (map fst (takeWhile (uncurry (==)) (BS.zip a b)))
+    common a b = map fst (takeWhile (uncurry (==)) (zip a b))
 
-asciiOrbit :: Word32 -> [Word32]
-asciiOrbit c
-  | c >= 65 && c <= 90 = [c, c + 32]
-  | c >= 97 && c <= 122 = [c, c - 32]
-  | otherwise = [c]
-
--- | First bytes of a match: every match begins with a byte in the
--- returned set. Empty when no usable set exists (including
--- nullable patterns). Sets larger than 24 bytes are not usable.
-firstBytes :: Ast -> [Word8]
-firstBytes ast
+-- | First stream code points of a match: every match begins
+-- with a stream code point in the returned set. The first
+-- argument supplies first-code-point sets for atoms
+-- (fragments, classes, dot), computed by the compiler from
+-- resolved classes and automata. The empty list means no
+-- usable set exists (including nullable patterns). Sets
+-- larger than 256 code points are not usable.
+firstCps :: (Ast -> Maybe [Word32]) -> Ast -> [Word32]
+firstCps atomFirst ast
   | nullable ast = []
-  | otherwise = case firstByteSet ast of
-      Just bs | length bs <= 24 && not (null bs) -> bs
-      _ -> []
+  | otherwise = case firstSet atomFirst ast of
+      Just cps ->
+        let cps' = dedup cps
+         in if null cps' || length cps' > 256 then [] else cps'
+      Nothing -> []
 
-firstByteSet :: Ast -> Maybe [Word8]
-firstByteSet (ALit c ci uni)
-  | ci && uni = Just (firstBytesOfCps (foldOrbit c))
-  | ci = Just (firstBytesOfCps (asciiOrbit c))
-  | otherwise = Just (firstBytesOfCps [c])
-firstByteSet (ACapture _ _ e) = firstByteSet e
-firstByteSet (AAssert _) = Just []
-firstByteSet AEmpty = Just []
-firstByteSet (AConcat es) = go es
+firstSet :: (Ast -> Maybe [Word32]) -> Ast -> Maybe [Word32]
+firstSet atomFirst (ACapture _ _ e) = firstSet atomFirst e
+firstSet atomFirst (AGroup e) = firstSet atomFirst e
+firstSet _ (AAssert _) = Just []
+firstSet _ AEmpty = Just []
+firstSet atomFirst (AConcat es) = go es
   where
     go [] = Just []
     go (e : rest) = do
-      bs <- firstByteSet e
+      cps <- firstSet atomFirst e
       if nullable e
         then do
-          bs' <- go rest
-          Just (unionBytes bs bs')
-        else Just bs
-firstByteSet (AAlt es) = do
-  bss <- traverse firstByteSet es
-  Just (foldl unionBytes [] bss)
-firstByteSet (ARepeat e _ _ _ _) =
-  -- A match through a repetition may begin with the body's
-  -- first byte at any minimum count; when the minimum is 0
-  -- the repetition is nullable and the enclosing concat
-  -- unions in what follows.
-  firstByteSet e
-firstByteSet (AClass expr ci uni) =
-  case classRangesApprox expr uni of
-    Just rs ->
-      Just
-        ( firstBytesOfRanges
-            ( if ci
-                then if uni then foldClose rs else foldCloseAscii rs
-                else rs
-            )
-        )
-    Nothing -> Nothing
-firstByteSet (AAny _ _) = Nothing
+          cps' <- go rest
+          Just (unionCps cps cps')
+        else Just cps
+firstSet atomFirst (AAlt es) = do
+  sets <- traverse (firstSet atomFirst) es
+  let all' = foldl unionCps [] sets
+  if length all' > 256 then Nothing else Just all'
+firstSet atomFirst (ARepeat e _ _ _ _) = firstSet atomFirst e
+firstSet atomFirst atom = atomFirst atom
 
-unionBytes :: [Word8] -> [Word8] -> [Word8]
-unionBytes a b = a ++ [x | x <- b, x `notElem` a]
+unionCps :: [Word32] -> [Word32] -> [Word32]
+unionCps a b = a ++ [x | x <- b, x `notElem` a]
 
-firstBytesOfCps :: [Word32] -> [Word8]
-firstBytesOfCps = foldl unionBytes [] . map firstByteOfCp
-  where
-    firstByteOfCp c =
-      maybe [] (\(b, _) -> [b]) (BS.uncons (encodeCp c))
-
-firstBytesOfRanges :: Ranges -> [Word8]
-firstBytesOfRanges rs =
-  [ b
-  | b <- [0 .. 255]
-  , not (null (intersectRanges rs (cpIntervalForFirstByte b)))
-  ]
-
--- | Code-point interval whose UTF-8 encodings begin with the byte.
-cpIntervalForFirstByte :: Word8 -> Ranges
-cpIntervalForFirstByte b
-  | b < 0x80 = [(fromIntegral b, fromIntegral b)]
-  | b < 0xC0 = []
-  | b < 0xE0 =
-      let lo = (fromIntegral (b - 0xC0) :: Word32) * 64
-       in [(max 0x80 lo, lo + 63)]
-  | b < 0xF0 =
-      let lo = (fromIntegral (b - 0xE0) :: Word32) * 4096
-       in [(max 0x800 lo, lo + 4095)]
-  | b < 0xF5 =
-      let lo = (fromIntegral (b - 0xF0) :: Word32) * 262144
-       in [(max 0x10000 lo, min 0x10FFFF (lo + 262143))]
-  | otherwise = []
-
--- | Range approximation for first-byte computation: properties are
--- resolved exactly; this is exact resolution, named for its use.
-classRangesApprox :: ClassExpr -> Bool -> Maybe Ranges
-classRangesApprox (CERanges rs) _ = Just rs
-classRangesApprox (CEUnion es) uni =
-  concat <$> traverse (\e -> classRangesApprox e uni) es
-classRangesApprox _ _ = Nothing
+dedup :: Eq a => [a] -> [a]
+dedup = foldr (\x acc -> if x `elem` acc then acc else x : acc) []

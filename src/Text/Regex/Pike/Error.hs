@@ -105,7 +105,7 @@ kindMessage (BadRepeat msg) = msg
 kindMessage (RepeatCountTooLarge n) =
   "repetition count "
     <> T.pack (show n)
-    <> " exceeds the limit of 1000"
+    <> " exceeds the limit of 1000000"
 kindMessage RepetitionMissingExpression =
   "repetition operator missing expression"
 kindMessage (BadEscape msg) = msg

@@ -1,29 +1,92 @@
 -- | Compilation from AST to program.
 --
--- Emission is continuation-style over labels: each node is compiled
--- with the label control flows to when the node finishes, and
--- returns its entry label. Instructions are prepended to the code
--- list, so a node's fall-through lands on the continuation emitted
--- before it. Labels are resolved to program counters in a final
--- pass. Counted repetitions are desugared to nested optionals,
--- which preserves greedy and lazy priority exactly.
+-- Compilation runs in three phases. First, property value
+-- regexes (@\\p{gc=/.../}@) are compiled so class
+-- resolution can match them against value strings. Second,
+-- every distinct class expression is resolved to ranges and
+-- split into singles and fragment automata
+-- ("Text.Regex.Pike.Compiler.Class"), which also yields the
+-- size bounds used to reject oversized programs before any
+-- instruction is emitted. Third, emission runs
+-- continuation-style over labels: each node is compiled with
+-- the label control flows to when the node finishes, and
+-- returns its entry label. Instructions are prepended to
+-- the code list, so a node's fall-through lands on the
+-- continuation emitted before it. Labels are resolved to
+-- program counters in a final pass.
+--
+-- Counted repetitions are desugared to nested optionals,
+-- which preserves greedy and lazy priority exactly. A final
+-- check compares the emitted size against the cap, so the
+-- bound is enforced even if an estimate is ever optimistic.
 module Text.Regex.Pike.Compiler
-  ( compileAst
-  , resolveClass
+  ( CompileParams (..)
+  , compileAst
   ) where
 
-import Control.Monad.Except (ExceptT, runExceptT, throwError)
+import Control.Monad.Except (ExceptT, runExceptT)
 import Control.Monad.State.Strict (State, get, modify', runState)
+import qualified Data.ByteString as BS
 import qualified Data.Map.Strict as Map
 import qualified Data.Text as T
+import qualified Data.Text.Encoding as TE
 import qualified Data.Vector as V
 import qualified Data.Vector.Unboxed as VU
 import Data.Word (Word32, Word64)
 
 import Text.Regex.Pike.AST
+import Text.Regex.Pike.Compiler.Class
+  ( ClassInfo (..)
+  , buildClassInfo
+  , resolveClassExpr
+  )
+import Text.Regex.Pike.Compiler.Fragment
+  ( AutoStateInfo (..)
+  , Automaton (..)
+  , Transition (..)
+  , buildFragmentAutomaton
+  , fragBound
+  , fragmentFirstCps
+  )
 import Text.Regex.Pike.Error
+import Text.Regex.Pike.Parser (parsePattern)
 import Text.Regex.Pike.Program
-import Text.Regex.Pike.Unicode
+import Text.Regex.Pike.Stream (buildStream, noNeeds, stLen)
+import Text.Regex.Pike.Transform (runToFragWith, transformPattern)
+import Text.Regex.Pike.Unicode.Properties (propertyRegexValues)
+import Text.Regex.Pike.Unicode.Ranges
+  ( Ranges
+  , complementRanges
+  , mkRanges
+  , nullRanges
+  , rangesPairs
+  )
+import Text.Regex.Pike.VM (SearchMode (..), VMResult (..), runVM)
+
+-- | Compilation parameters.
+data CompileParams = CompileParams
+  { -- | Maximum program size in instructions.
+    cpCap :: !Int
+  , -- | Longest-match mode.
+    cpLongest :: !Bool
+  , -- | Number of capture groups.
+    cpGroups :: !Int
+  , -- | Group names in group order (excluding group 0).
+    cpNames :: ![Maybe T.Text]
+  , -- | Pattern byte length, for error spans.
+    cpPatLen :: !Int
+  , -- | Whether the input stream is canonically decomposed.
+    cpCanonical :: !Bool
+  , -- | Grapheme-cluster mode.
+    cpGraphemeMode :: !Bool
+  , -- | Whether the DFA search layer may be used.
+    cpDFA :: !Bool
+  , -- | Full case folding enabled.
+    cpFullFold :: !Bool
+  , -- | Property-regex nesting depth (recursion guard).
+    cpDepth :: !Int
+  }
+  deriving (Show)
 
 type Label = Int
 
@@ -43,56 +106,241 @@ data CState = CState
   , cClasses :: ![Class]
   , cClassMap :: !(Map.Map Ranges Int)
   , cAliases :: !(Map.Map Label Label)
-  , cClassCache :: !(Map.Map (ClassExpr, Bool, Bool) Ranges)
+  , cParams :: !CompileParams
+  , cClassInfos :: !(Map.Map (ClassExpr, Bool, Bool) ClassInfo)
   }
 
 type C a = ExceptT Error (State CState) a
 
--- | Compile an AST. Arguments: program-size cap, longest-match
--- mode, group count, group names, pattern byte length (for error
--- spans), and the AST.
-compileAst ::
-  Int -> Bool -> Int -> [Maybe T.Text] -> Int -> Ast -> Either Error Program
-compileAst cap longest groups names patLen ast
-  | estimated > cap =
-      Left
+-- | Compile a transformed AST to a program.
+compileAst :: CompileParams -> Ast -> Either Error Program
+compileAst params ast = do
+  propMap <- compilePropertyRegexes params ast
+  let matcher rtxt vtxt = case Map.lookup rtxt propMap of
+        Just prog -> anchoredFullMatch prog vtxt
+        Nothing -> False
+  classInfos <- resolveClasses params matcher ast
+  let classSize expr ci uni =
+        maybe 1000000000 ciBound (Map.lookup (expr, ci, uni) classInfos)
+      fragB = fragBound (cpCanonical params)
+      estimated = astSize classSize fragB (cpCap params) ast
+      tooLarge est =
         ProgramTooLarge
-          { eCap = cap
-          , eEstimated = estimated
-          , eSpan = maybe (Span 0 patLen) id (largestRepeatSpan cap ast)
+          { eCap = cpCap params
+          , eEstimated = est
+          , eSpan =
+              maybe
+                (Span 0 (cpPatLen params))
+                id
+                (largestRepeatSpan classSize fragB (cpCap params) ast)
           }
-  | otherwise =
+  if estimated > cpCap params
+    then Left (tooLarge estimated)
+    else do
+      let initialState =
+            CState
+              { cCode = []
+              , cNextLabel = 0
+              , cClasses = []
+              , cClassMap = Map.empty
+              , cAliases = Map.empty
+              , cParams = params
+              , cClassInfos = classInfos
+              }
+          build = do
+            matchLabel <- emitLabeled EMatch
+            _ <- compileNode (ACapture 0 Nothing ast) matchLabel
+            st <- get
+            pure (resolve st)
       case runState (runExceptT build) initialState of
         (Left e, _) -> Left e
-        (Right insts, st) ->
-          Right
-            Program
-              { progInsts = insts
-              , progClasses = V.fromList (reverse (cClasses st))
-              , progSlots = 2 * (groups + 1)
-              , progGroupNames = V.fromList (Nothing : names)
-              , progAnchored = anchoredAst ast
-              , progNullable = nullable ast
-              , progPrefixes = maybe [] id (literalPrefixes ast)
-              , progFirstBytes = firstBytes ast
-              , progLongest = longest
-              }
+        (Right insts, st)
+          | VU.length insts > cpCap params ->
+              Left (tooLarge (VU.length insts))
+          | otherwise ->
+              Right
+                Program
+                  { progInsts = insts
+                  , progClasses = V.fromList (reverse (cClasses st))
+                  , progSlots = 2 * (cpGroups params + 1)
+                  , progGroupNames = V.fromList (Nothing : cpNames params)
+                  , progAnchored = anchoredAst ast
+                  , progNullable = nullable ast
+                  , progPrefixes = streamPrefixes (cpCanonical params) ast
+                  , progFirstCps = firstCps (atomFirst params classInfos) ast
+                  , progLongest = cpLongest params
+                  , progCanonical = cpCanonical params
+                  , progNeedsGrapheme = needsGrapheme params ast
+                  , progNeedsWord = needsKind isWordUax ast
+                  , progNeedsSentence = needsKind isSentence ast
+                  , progGraphemeMode = cpGraphemeMode params
+                  , progDFA = cpDFA params
+                  , progMatchPc = matchPcOf insts
+                  }
+
+matchPcOf :: VU.Vector Word64 -> Int
+matchPcOf insts =
+  maybe 0 id (VU.findIndex (\w -> decodeInst w == IMatch) insts)
+
+-- ---------------------------------------------------------- property regexes
+
+compilePropertyRegexes ::
+  CompileParams -> Ast -> Either Error (Map.Map T.Text Program)
+compilePropertyRegexes params ast = do
+  entries <- traverse compileSpec (collectPropertySpecs ast)
+  pure (Map.fromList (concat entries))
   where
-    estimated = astSize cap ast
-    initialState =
-      CState
-        { cCode = []
-        , cNextLabel = 0
-        , cClasses = []
-        , cClassMap = Map.empty
-        , cAliases = Map.empty
-        , cClassCache = Map.empty
-        }
-    build = do
-      matchLabel <- emitLabeled EMatch
-      _ <- compileNode (ACapture 0 Nothing ast) matchLabel
-      st <- get
-      pure (resolve st)
+    compileSpec (spec, sp) =
+      traverse
+        (\rtxt -> (,) rtxt <$> compileValueRegex params sp spec rtxt)
+        (propertyRegexValues spec)
+
+compileValueRegex ::
+  CompileParams -> Span -> T.Text -> T.Text -> Either Error Program
+compileValueRegex params sp spec rtxt
+  | cpDepth params >= 4 = Left (ParseError sp (BadProperty spec))
+  | otherwise = do
+      let bytes = TE.encodeUtf8 rtxt
+      (ast2, groups2, names2) <-
+        case parsePattern defaultFlags bytes of
+          Left _ -> Left (ParseError sp (BadProperty spec))
+          Right parsed -> Right parsed
+      let (ast2', _) = transformPattern False False False ast2
+      case compileAst
+        params
+          { cpLongest = True
+          , cpGroups = groups2
+          , cpNames = names2
+          , cpPatLen = BS.length bytes
+          , cpCanonical = False
+          , cpGraphemeMode = False
+          , cpDFA = False
+          , cpFullFold = False
+          , cpDepth = cpDepth params + 1
+          }
+        ast2' of
+        Left _ -> Left (ParseError sp (BadProperty spec))
+        Right prog -> Right prog
+
+anchoredFullMatch :: Program -> T.Text -> Bool
+anchoredFullMatch prog vtxt =
+  let stream = buildStream False noNeeds (TE.encodeUtf8 vtxt)
+   in case runVM prog stream 0 (stLen stream) Anchored True of
+        Just res -> vmrStreamCaps res == [0, stLen stream]
+        Nothing -> False
+
+collectPropertySpecs :: Ast -> [(T.Text, Span)]
+collectPropertySpecs = go
+  where
+    go (AClass expr _ _) = goExpr expr
+    go (AConcat es) = concatMap go es
+    go (AAlt es) = concatMap go es
+    go (ARepeat e _ _ _ _) = go e
+    go (ACapture _ _ e) = go e
+    go (AGroup e) = go e
+    go _ = []
+    goExpr (CEProperty spec sp) = [(spec, sp)]
+    goExpr (CEUnion es) = concatMap goExpr es
+    goExpr (CEInter a b) = goExpr a ++ goExpr b
+    goExpr (CEDiff a b) = goExpr a ++ goExpr b
+    goExpr (CESymDiff a b) = goExpr a ++ goExpr b
+    goExpr (CENeg e) = goExpr e
+    goExpr _ = []
+
+-- ---------------------------------------------------------- class resolution
+
+resolveClasses ::
+  CompileParams ->
+  (T.Text -> T.Text -> Bool) ->
+  Ast ->
+  Either Error (Map.Map (ClassExpr, Bool, Bool) ClassInfo)
+resolveClasses params matcher ast = do
+  entries <- traverse resolveOne (Map.keys keys)
+  pure (Map.fromList entries)
+  where
+    keys =
+      Map.fromList
+        [((expr, ci, uni), ()) | (expr, ci, uni) <- collectClasses ast]
+    resolveOne key@(expr, ci, uni) = do
+      (ranges, strings) <-
+        resolveClassExpr matcher (cpFullFold params) expr ci uni
+      let info =
+            buildClassInfo
+              (cpCanonical params)
+              (cpFullFold params)
+              ci
+              uni
+              ranges
+              strings
+      pure (key, info)
+
+collectClasses :: Ast -> [(ClassExpr, Bool, Bool)]
+collectClasses = go
+  where
+    go (AClass expr ci uni) = [(expr, ci, uni)]
+    go (AConcat es) = concatMap go es
+    go (AAlt es) = concatMap go es
+    go (ARepeat e _ _ _ _) = go e
+    go (ACapture _ _ e) = go e
+    go (AGroup e) = go e
+    go _ = []
+
+atomFirst ::
+  CompileParams ->
+  Map.Map (ClassExpr, Bool, Bool) ClassInfo ->
+  Ast ->
+  Maybe [Word32]
+atomFirst params _ (AFrag fd) =
+  fragmentFirstCps (cpCanonical params) fd
+atomFirst params _ (ALit c ci uni) =
+  fragmentFirstCps
+    (cpCanonical params)
+    (runToFragWith (cpFullFold params) (cpCanonical params) [c] ci uni)
+atomFirst _ infos (AClass expr ci uni) =
+  ciFirstCps =<< Map.lookup (expr, ci, uni) infos
+atomFirst _ _ _ = Nothing
+
+-- ---------------------------------------------------------- stream needs
+
+needsGrapheme :: CompileParams -> Ast -> Bool
+needsGrapheme params ast =
+  cpGraphemeMode params || needsKind isGrapheme ast || hasCluster ast
+  where
+    hasCluster (AGraphemeCluster _ _) = True
+    hasCluster (AConcat es) = any hasCluster es
+    hasCluster (AAlt es) = any hasCluster es
+    hasCluster (ARepeat e _ _ _ _) = hasCluster e
+    hasCluster (ACapture _ _ e) = hasCluster e
+    hasCluster (AGroup e) = hasCluster e
+    hasCluster _ = False
+
+isGrapheme :: AssertKind -> Bool
+isGrapheme AGraphemeBoundary = True
+isGrapheme ANotGraphemeBoundary = True
+isGrapheme _ = False
+
+isWordUax :: AssertKind -> Bool
+isWordUax AWordBoundaryUax = True
+isWordUax ANotWordBoundaryUax = True
+isWordUax _ = False
+
+isSentence :: AssertKind -> Bool
+isSentence ASentenceBoundary = True
+isSentence ANotSentenceBoundary = True
+isSentence _ = False
+
+needsKind :: (AssertKind -> Bool) -> Ast -> Bool
+needsKind p = go
+  where
+    go (AAssert k) = p k
+    go (AConcat es) = any go es
+    go (AAlt es) = any go es
+    go (ARepeat e _ _ _ _) = go e
+    go (ACapture _ _ e) = go e
+    go (AGroup e) = go e
+    go _ = False
+
+-- ---------------------------------------------------------- emission
 
 resolve :: CState -> VU.Vector Word64
 resolve st =
@@ -163,31 +411,75 @@ splitOrder :: Greed -> Label -> Label -> (Label, Label)
 splitOrder Greedy body next = (body, next)
 splitOrder Lazy body next = (next, body)
 
+emitConsumeRanges :: Ranges -> C Label
+emitConsumeRanges rs = case rangesPairs rs of
+  [(lo, hi)]
+    | lo == hi -> emitLabeled (EChar lo)
+  _ -> do
+    i <- classIndex rs
+    emitLabeled (EClass i)
+
+-- A dead end: a jump to itself. Epsilon closure marks the
+-- pc seen, pushes it once more, finds it seen, and the
+-- thread dies.
+emitDead :: C Label
+emitDead = do
+  l <- freshLabel
+  emitAt l (EJmp l)
+  pure l
+
 compileNode :: Ast -> Label -> C Label
 compileNode AEmpty next = pure next
-compileNode (ALit c ci uni) _
-  | not ci = emitLabeled (EChar c)
-  | otherwise =
-      case orbit of
-        [_] -> emitLabeled (EChar c)
-        _ -> do
-          i <- classIndex [(x, x) | x <- orbit]
-          emitLabeled (EClass i)
-  where
-    orbit = if uni then foldOrbit c else asciiOrbit c
-compileNode (AAny dotAll crlf) _ = emitLabeled (EAny dotAll crlf)
-compileNode (AClass expr ci uni) _ = do
-  rs <- resolveClass expr ci uni
-  case rs of
-    [(lo, hi)] | lo == hi -> emitLabeled (EChar lo)
-    _ -> do
-      i <- classIndex rs
-      emitLabeled (EClass i)
+compileNode (ALit c ci uni) next = do
+  st <- get
+  let params = cParams st
+  compileNode
+    ( AFrag
+        ( runToFragWith
+            (cpFullFold params)
+            (cpCanonical params)
+            [c]
+            ci
+            uni
+        )
+    )
+    next
+compileNode (AFrag fd) next = do
+  st <- get
+  emitAutomaton
+    (buildFragmentAutomaton (cpCanonical (cParams st)) fd)
+    next
+compileNode (AAny dotAll crlf) next = emitDot dotAll crlf next
+compileNode (AGraphemeCluster dotAll crlf) next =
+  emitCluster dotAll crlf next
+compileNode (AClass expr ci uni) next = do
+  st <- get
+  case Map.lookup (expr, ci, uni) (cClassInfos st) of
+    Just info -> emitClass info next
+    Nothing -> emitDead
 compileNode (AAssert kind) _ = emitLabeled (EAssert kind)
+compileNode (AGroup e) next = compileNode e next
 compileNode (ACapture idx _ e) _next = do
+  st <- get
+  let canonical = cpCanonical (cParams st)
   endSave <- emitLabeled (ESave (2 * idx + 1))
-  _ <- compileNode e endSave
-  emitLabeled (ESave (2 * idx))
+  endEntry <-
+    if canonical
+      then do
+        origL <- emitLabeled (EAssert AOrigBoundary)
+        if idx == 0
+          then emitLabeled (EAssert ACanonicalBoundary)
+          else pure origL
+      else pure endSave
+  _ <- compileNode e endEntry
+  startSave <- emitLabeled (ESave (2 * idx))
+  if canonical
+    then do
+      origL <- emitLabeled (EAssert AOrigBoundary)
+      if idx == 0
+        then emitLabeled (EAssert ACanonicalBoundary)
+        else pure origL
+    else pure startSave
 compileNode (AConcat es) next =
   foldr (\e acc -> acc >>= compileNode e) (pure next) es
 compileNode (AAlt []) next = pure next
@@ -203,8 +495,7 @@ compileNode (AAlt es) next = do
     emitSplits [entry] = pure entry
     emitSplits (entry : rest) = do
       restEntry <- emitSplits rest
-      let (x, y) = (entry, restEntry)
-      emitLabeled (ESplit x y)
+      emitLabeled (ESplit entry restEntry)
 compileNode (ARepeat e 0 Nothing greed _) next = do
   -- A star has two splits: an entry split and a loop split.
   -- The body falls through to the loop split. With a single
@@ -268,12 +559,6 @@ compileNode (ARepeat e n Nothing greed sp) next
 compileNode (ARepeat e n mx greed _) next =
   compileNode (desugarRepeat e n mx greed) next
 
-asciiOrbit :: Word32 -> [Word32]
-asciiOrbit c
-  | c >= 65 && c <= 90 = [c, c + 32]
-  | c >= 97 && c <= 122 = [c, c - 32]
-  | otherwise = [c]
-
 -- | Desugar a counted repetition. @e{n,m}@ becomes @n@ copies of
 -- @e@ followed by @m-n@ nested optionals; @e{n,}@ becomes @n@
 -- copies followed by a star.
@@ -291,47 +576,130 @@ desugarRepeat e n mx greed =
     concatAst [x] = x
     concatAst xs = AConcat xs
 
--- | Resolve a class expression to ranges. Case folding closes
--- leaf range sets before set operations and negation apply.
--- Results are cached: counted-repetition desugaring compiles
--- the same class expression many times.
-resolveClass :: ClassExpr -> Bool -> Bool -> C Ranges
-resolveClass expr ci uni = do
-  st <- get
-  case Map.lookup (expr, ci, uni) (cClassCache st) of
-    Just rs -> pure rs
-    Nothing -> do
-      rs <- resolveClassUncached expr ci uni
-      modify'
-        (\s -> s {cClassCache = Map.insert (expr, ci, uni) rs (cClassCache s)})
-      pure rs
+-- ---------------------------------------------------------- automata and atoms
 
-resolveClassUncached :: ClassExpr -> Bool -> Bool -> C Ranges
-resolveClassUncached expr ci uni = go expr
+-- Emit a fragment automaton. Transitions are tried before
+-- the accept exit, so longer fragment matches win (the
+-- UTS #18 string rule). Boundary alignment of match and
+-- capture endpoints is asserted at saves and at the match
+-- instruction, not at atom exits: under canonical matching
+-- an atom may end inside a combining sequence as long as
+-- the enclosing match and capture boundaries align.
+emitAutomaton :: Automaton -> Label -> C Label
+emitAutomaton auto next = do
+  deadL <- emitDead
+  acceptL <- emitLabeled (EJmp next)
+  stateLabels <- V.fromList <$> mapM (const freshLabel) (auStates auto)
+  mapM_ (emitState deadL acceptL stateLabels) (zip [0 ..] (auStates auto))
+  -- The entry jump is emitted last so it is physically
+  -- first in the block: predecessors that fall through
+  -- (assertions, saves) reach the start state, not
+  -- whichever state block happens to be first.
+  emitLabeled (EJmp (V.unsafeIndex stateLabels (auStart auto)))
   where
-    go :: ClassExpr -> C Ranges
-    fold rs
-      | ci && uni = foldClose rs
-      | ci = foldCloseAscii rs
-      | otherwise = rs
-    go (CERanges rs) = pure (fold rs)
-    go (CEProperty name) =
-      case lookupProperty name of
-        Just rs -> pure (fold rs)
-        Nothing ->
-          throwError (ParseError (Span 0 0) (BadProperty name))
-    go (CEPosix name neg) =
-      case posixClass name of
-        Just rs ->
-          pure (if neg then complementRanges (fold rs) else fold rs)
-        Nothing ->
-          throwError
-            ( ParseError
-                (Span 0 0)
-                (BadProperty ("unrecognized POSIX character class: " <> name))
+    emitState deadL acceptL stateLabels (i, info) = do
+      transEntries <-
+        mapM (emitTransition stateLabels) (mergeTransitions (asiTransitions info))
+      let fallback = if asiAccept info then acceptL else deadL
+      entry <- chainSplits transEntries fallback
+      aliasLabel (V.unsafeIndex stateLabels i) entry
+    emitTransition stateLabels tr = do
+      _ <- emitLabeled (EJmp (V.unsafeIndex stateLabels (trTarget tr)))
+      consumeL <- emitConsumeRanges (trRanges tr)
+      case trGuard tr of
+        Just guard -> emitLabeled (EAssert guard)
+        Nothing -> pure consumeL
+    chainSplits [] fallback = pure fallback
+    chainSplits (t : ts) fallback = do
+      rest <- chainSplits ts fallback
+      emitLabeled (ESplit t rest)
+    -- Transitions to the same target under the same guard
+    -- merge into one consume over the union of their ranges:
+    -- full folding produces many feed transitions per state
+    -- that differ only in their ranges.
+    mergeTransitions transitions =
+      [ Transition (mconcat ranges) guard target
+      | ((guard, target), ranges) <-
+          Map.toList
+            ( Map.fromListWith
+                (++)
+                [ ((trGuard tr, trTarget tr), [trRanges tr])
+                | tr <- transitions
+                ]
             )
-    go (CEUnion es) = mergeRanges . concat <$> mapM go es
-    go (CEInter a b) = intersectRanges <$> go a <*> go b
-    go (CEDiff a b) = diffRanges <$> go a <*> go b
-    go (CESymDiff a b) = symDiffRanges <$> go a <*> go b
-    go (CENeg e) = complementRanges <$> go e
+      ]
+
+-- Emit a class atom: fragment alternatives first (longer
+-- matches win), then the singles class.
+emitClass :: ClassInfo -> Label -> C Label
+emitClass info next = do
+  singlesEntry <-
+    if nullRanges (ciSingles info)
+      then pure Nothing
+      else do
+        _ <- emitLabeled (EJmp next)
+        entry <- emitConsumeRanges (ciSingles info)
+        pure (Just entry)
+  fragEntry <- case ciAutomaton info of
+    Just auto -> Just <$> emitAutomaton auto next
+    Nothing -> pure Nothing
+  case (fragEntry, singlesEntry) of
+    (Just f, Just s) -> emitLabeled (ESplit f s)
+    (Just f, Nothing) -> pure f
+    (Nothing, Just s) -> pure s
+    (Nothing, Nothing) -> emitDead
+
+allScalars :: Ranges
+allScalars = mkRanges [(0, 0xD7FF), (0xE000, 0x10FFFF)]
+
+-- Dot: consume one original code point. The first stream
+-- code point is restricted by the dot-all and CRLF flags;
+-- the remainder of the original code point's decomposition
+-- is consumed unconditionally up to the original boundary.
+-- In canonical mode the dot consumes one canonical unit:
+-- stream code points up to the next position that is both
+-- a unit and an original boundary, so a starter and its
+-- combining marks (and a Hangul jamo sequence) match as
+-- one character in composed and decomposed text alike.
+emitDot :: Bool -> Bool -> Label -> C Label
+emitDot dotAll crlf next = do
+  st <- get
+  if cpCanonical (cParams st)
+    then do
+      _ <- emitLabeled (EJmp next)
+      _ <- emitLabeled (EAssert AOrigBoundary)
+      exitL <- emitLabeled (EAssert AUnitBoundary)
+      loopL <- freshLabel
+      _ <- emitLabeled (EJmp loopL)
+      contL <- emitConsumeRanges allScalars
+      emitAt loopL (ESplit exitL contL)
+      emitConsumeRanges firstRanges
+    else do
+      _ <- emitLabeled (EJmp next)
+      exitL <- emitLabeled (EAssert AOrigBoundary)
+      loopL <- freshLabel
+      _ <- emitLabeled (EJmp loopL)
+      _ <- emitConsumeRanges allScalars
+      contL <- emitLabeled (EAssert ANotOrigBoundary)
+      emitAt loopL (ESplit contL exitL)
+      emitConsumeRanges firstRanges
+  where
+    firstRanges
+      | dotAll = allScalars
+      | otherwise =
+          complementRanges (mkRanges ([(10, 10)] ++ [(13, 13) | crlf]))
+
+-- A grapheme cluster: consume original code points until
+-- the next grapheme boundary. The first code point is
+-- restricted by the dot-all and CRLF flags (for @\\X@ both
+-- are permissive).
+emitCluster :: Bool -> Bool -> Label -> C Label
+emitCluster dotAll crlf next = do
+  _ <- emitLabeled (EJmp next)
+  exitL <- emitLabeled (EAssert AGraphemeBoundary)
+  loopL <- freshLabel
+  contBody <- emitDot True False loopL
+  _ <- pure contBody
+  contL <- emitLabeled (EAssert ANotGraphemeBoundary)
+  emitAt loopL (ESplit contL exitL)
+  emitDot dotAll crlf loopL

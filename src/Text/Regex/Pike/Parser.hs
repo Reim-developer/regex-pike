@@ -23,12 +23,23 @@ import Data.Word (Word32)
 
 import Text.Regex.Pike.AST
 import Text.Regex.Pike.Error
-import Text.Regex.Pike.Unicode (lookupProperty, perlRanges, posixClass)
+import Text.Regex.Pike.Unicode
+  ( emptyRanges
+  , lookupName
+  , lookupNamedSequence
+  , mkRanges
+  , perlRanges
+  , posixClass
+  , propertySpecKnown
+  )
 import Text.Regex.Pike.Utf8 (decodeAt)
 
 -- | Maximum bound of a counted repetition.
+-- Repetition counts are bounded here only to keep the
+-- parser's arithmetic small; the program-size estimate
+-- (optMaxProgramSize) is the real limit on expansion.
 maxRepeatCount :: Int
-maxRepeatCount = 1000
+maxRepeatCount = 1000000
 
 -- | Maximum group/class nesting depth.
 maxNestingDepth :: Int
@@ -618,11 +629,24 @@ escapeWith start flags c
           named <- boundaryKindAhead
           if named
             then do
-              kind <- parseWordBoundaryKind start
+              kind <- parseBoundaryKind start False
               pure (AAssert (kind (fUnicode flags)))
             else pure (AAssert (AWordBoundary (fUnicode flags)))
         _ -> pure (AAssert (AWordBoundary (fUnicode flags)))
-  | c == 66 = advance >> pure (AAssert (ANotWordBoundary (fUnicode flags)))
+  | c == 66 = do
+      void advance
+      mc <- peekCp
+      case mc of
+        Just 123 -> do
+          named <- boundaryKindAhead
+          if named
+            then do
+              kind <- parseBoundaryKind start True
+              pure (AAssert (kind (fUnicode flags)))
+            else pure (AAssert (ANotWordBoundary (fUnicode flags)))
+        _ -> pure (AAssert (ANotWordBoundary (fUnicode flags)))
+  | c == 88 = advance >> pure (AGraphemeCluster True False)
+  | c == 78 = parseNamedChar start flags
   | c == 65 = advance >> pure (AAssert AStartText)
   | c == 122 = advance >> pure (AAssert AEndText)
   | c == 90 = do
@@ -668,29 +692,80 @@ isAsciiAlnum :: Word32 -> Bool
 isAsciiAlnum c =
   (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122)
 
--- | Whether one of the four valid \\b{...} boundary forms
+-- | Whether one of the valid \\b{...} boundary forms
 -- follows at the current position. When none follows, the
 -- brace is left for repetition-quantifier parsing.
 boundaryKindAhead :: P Bool
 boundaryKindAhead = do
   st <- getState
   let rest = BS.drop (psPos st) (psInput st)
-      forms = ["{start-half}", "{end-half}", "{start}", "{end}"]
+      forms =
+        [ "{start-half}"
+        , "{end-half}"
+        , "{start}"
+        , "{end}"
+        , "{g}"
+        , "{w}"
+        , "{s}"
+        ]
   pure (any (`BS.isPrefixOf` rest) forms)
 
-parseWordBoundaryKind :: Int -> P (Bool -> AssertKind)
-parseWordBoundaryKind start = do
+parseBoundaryKind :: Int -> Bool -> P (Bool -> AssertKind)
+parseBoundaryKind start negated = do
   void advance
   name <- readUntilCloseBrace start
-  case name of
-    "start" -> pure AWordStart
-    "end" -> pure AWordEnd
-    "start-half" -> pure AWordStartHalf
-    "end-half" -> pure AWordEndHalf
+  case (name, negated) of
+    ("g", False) -> pure (const AGraphemeBoundary)
+    ("g", True) -> pure (const ANotGraphemeBoundary)
+    ("w", False) -> pure (const AWordBoundaryUax)
+    ("w", True) -> pure (const ANotWordBoundaryUax)
+    ("s", False) -> pure (const ASentenceBoundary)
+    ("s", True) -> pure (const ANotSentenceBoundary)
+    ("start", False) -> pure AWordStart
+    ("end", False) -> pure AWordEnd
+    ("start-half", False) -> pure AWordStartHalf
+    ("end-half", False) -> pure AWordEndHalf
     _ ->
       errAt
         (Span start (start + 2))
         (BadEscape ("unrecognized word boundary: \\b{" <> name <> "}"))
+
+-- | Parse @\\N{...}@: a named character or named sequence
+-- (UTS #18 RL2.5). A sequence becomes a non-capturing group
+-- so it behaves as a single element for quantifiers.
+parseNamedChar :: Int -> Flags -> P Ast
+parseNamedChar start flags = do
+  void advance
+  mc <- peekCp
+  case mc of
+    Just 123 -> do
+      void advance
+      name <- readUntilCloseBrace start
+      case lookupName name of
+        [cp] ->
+          pure (ALit cp (fCaseInsensitive flags) (fUnicode flags))
+        [] -> case lookupNamedSequence name of
+          Just cps ->
+            pure
+              ( AGroup
+                  ( AConcat
+                      [ ALit cp (fCaseInsensitive flags) (fUnicode flags)
+                      | cp <- cps
+                      ]
+                  )
+              )
+          Nothing -> do
+            sp <- spanFrom start
+            errAt
+              sp
+              (BadProperty ("unrecognized character name: " <> name))
+        _ -> do
+          sp <- spanFrom start
+          errAt sp (BadProperty ("ambiguous character name: " <> name))
+    _ ->
+      errAt
+        (Span start (start + 2))
+        (BadEscape "expected { after \\N")
 
 readUntilCloseBrace :: Int -> P T.Text
 readUntilCloseBrace start = go []
@@ -716,16 +791,52 @@ parseProperty start negated = do
       name <- case mc of
         Just 123 -> do
           void advance
-          readUntilCloseBrace start
+          readPropertyContent start
         Just c -> advance >> pure (T.singleton (cpChar c))
         Nothing ->
           errAt (Span start (start + 1)) (BadEscape "incomplete escape sequence")
-      case lookupProperty name of
-        Nothing -> do
-          sp <- spanFrom start
-          errAt sp (BadProperty name)
-        Just _ ->
-          pure (if negated then CENeg (CEProperty name) else CEProperty name)
+      sp <- spanFrom start
+      if propertySpecKnown name
+        then
+          pure
+            ( if negated
+                then CENeg (CEProperty name sp)
+                else CEProperty name sp
+            )
+        else errAt sp (BadProperty name)
+
+-- Read a @\\p{...}@ body. A @/regex/@ value may contain
+-- braces, so the closing brace is recognized only outside
+-- a regex value (and outside its character classes).
+readPropertyContent :: Int -> P T.Text
+readPropertyContent start = go [] False False False False False
+  where
+    -- acc, seenEq, valueStarted, inRegex, inClass, escaped
+    go acc seenEq valueStarted inRegex inClass escaped = do
+      mc <- peekCp
+      case mc of
+        Nothing ->
+          errAt (Span start (start + 1)) (BadEscape "unclosed escape sequence")
+        Just c
+          | escaped -> advance >> go (cpChar c : acc) seenEq True inRegex inClass False
+          | inRegex && c == 92 ->
+              advance >> go (cpChar c : acc) seenEq True inRegex inClass True
+          | inRegex && c == 91 ->
+              advance >> go (cpChar c : acc) seenEq True inRegex True False
+          | inRegex && c == 93 && inClass ->
+              advance >> go (cpChar c : acc) seenEq True inRegex False False
+          | inRegex && c == 47 && not inClass ->
+              advance >> go (cpChar c : acc) seenEq True False inClass False
+          | c == 125 && not inRegex ->
+              advance >> pure (T.pack (reverse acc))
+          | otherwise -> do
+              void advance
+              let seenEq' = seenEq || c == 61
+                  valueStarted' = valueStarted || (seenEq && c /= 61)
+                  inRegex' =
+                    inRegex
+                      || (seenEq && not valueStarted && c == 47)
+              go (cpChar c : acc) seenEq' valueStarted' inRegex' inClass False
 
 parseHexEscape :: Int -> Word32 -> P Word32
 parseHexEscape start kind = do
@@ -878,7 +989,7 @@ parseClassUnion :: Bool -> P ClassExpr
 parseClassUnion isFirstUnion = do
   items <- go True
   pure $ case items of
-    [] -> CERanges []
+    [] -> CERanges emptyRanges
     [x] -> x
     xs -> CEUnion xs
   where
@@ -919,12 +1030,12 @@ parseClassItem isFirstItem = do
                     ( InvalidRange
                         "invalid character class range, the start must be <= the end"
                     )
-              | otherwise -> pure (CERanges [(lo, hi)])
+              | otherwise -> pure (CERanges (mkRanges [(lo, hi)]))
             CIExpr _ ->
               errAt
                 (Span start (start + 1))
                 (InvalidRange "invalid range boundary, must be a literal")
-        else pure (CERanges [(lo, lo)])
+        else pure (CERanges (mkRanges [(lo, lo)]))
     CIExpr expr -> do
       isRange <- peekRangeDash
       if isRange
@@ -998,7 +1109,9 @@ parseClassEscape = do
               expr0 = CERanges (perlRanges kind (fUnicode flags))
           pure (CIExpr (if neg then CENeg expr0 else expr0))
       | c == 112 || c == 80 -> CIExpr <$> parseProperty start (c == 80)
-      | c == 98 ->
+      | c == 78 -> parseNamedCharClass start
+      | c == 113 -> parseQuotedStringClass start
+      | c == 98 || c == 88 ->
           errAt
             (Span start (start + 2))
             (BadEscape "invalid escape sequence found in character class")
@@ -1020,3 +1133,81 @@ parseClassEscape = do
             sp
             (BadEscape ("unrecognized escape sequence: \\" <> T.singleton (cpChar c)))
       | otherwise -> advance >> pure (CISingle c)
+
+-- | Parse @\\N{...}@ inside a character class: a named
+-- character is a single class item; a named sequence is a
+-- string alternative.
+parseNamedCharClass :: Int -> P ClassItem
+parseNamedCharClass start = do
+  void advance
+  mc <- peekCp
+  case mc of
+    Just 123 -> do
+      void advance
+      name <- readUntilCloseBrace start
+      case lookupName name of
+        [cp] -> pure (CISingle cp)
+        [] -> case lookupNamedSequence name of
+          Just cps -> do
+            sp <- spanFrom start
+            pure (CIExpr (CEString cps sp))
+          Nothing -> do
+            sp <- spanFrom start
+            errAt
+              sp
+              (BadProperty ("unrecognized character name: " <> name))
+        _ -> do
+          sp <- spanFrom start
+          errAt sp (BadProperty ("ambiguous character name: " <> name))
+    _ ->
+      errAt
+        (Span start (start + 2))
+        (BadEscape "expected { after \\N")
+
+-- | Parse @\\q{...}@ inside a character class: a literal
+-- string alternative (UTS #18 RL2.2). Backslash escapes the
+-- next code point literally; hexadecimal escapes are also
+-- accepted.
+parseQuotedStringClass :: Int -> P ClassItem
+parseQuotedStringClass start = do
+  void advance
+  mc <- peekCp
+  case mc of
+    Just 123 -> do
+      void advance
+      cps <- go []
+      if null cps
+        then
+          errAt
+            (Span start (start + 2))
+            (BadEscape "empty string in \\q{...}")
+        else do
+          sp <- spanFrom start
+          pure (CIExpr (CEString cps sp))
+    _ ->
+      errAt
+        (Span start (start + 2))
+        (BadEscape "expected { after \\q")
+  where
+    go acc = do
+      mc <- peekCp
+      case mc of
+        Nothing ->
+          errAt
+            (Span start (start + 1))
+            (BadEscape "unclosed escape sequence")
+        Just 125 -> advance >> pure (reverse acc)
+        Just 92 -> do
+          void advance
+          mc2 <- peekCp
+          case mc2 of
+            Just c
+              | c == 120 || c == 117 || c == 85 -> do
+                  cp <- parseHexEscape start c
+                  go (cp : acc)
+              | otherwise -> advance >> go (c : acc)
+            Nothing ->
+              errAt
+                (Span start (start + 1))
+                (BadEscape "unclosed escape sequence")
+        Just c -> advance >> go (c : acc)

@@ -18,14 +18,13 @@ module Text.Regex.Pike.Program
   ) where
 
 import Data.Bits ((.&.), (.|.), shiftL, shiftR)
-import qualified Data.ByteString as BS
 import qualified Data.Text as T
 import qualified Data.Vector as V
 import qualified Data.Vector.Unboxed as VU
-import Data.Word (Word32, Word64, Word8)
+import Data.Word (Word32, Word64)
 
 import Text.Regex.Pike.AST (AssertKind (..))
-import Text.Regex.Pike.Unicode (Ranges, mergeRanges)
+import Text.Regex.Pike.Unicode (Ranges, rangesPairs)
 
 -- | A VM instruction. Instructions are stored packed into
 -- 64-bit words in @Program@; see 'decodeInst'.
@@ -94,6 +93,18 @@ assertKindCode (AWordStart uni) = if uni then 10 else 11
 assertKindCode (AWordEnd uni) = if uni then 12 else 13
 assertKindCode (AWordStartHalf uni) = if uni then 14 else 15
 assertKindCode (AWordEndHalf uni) = if uni then 16 else 17
+assertKindCode AOrigBoundary = 18
+assertKindCode ANotOrigBoundary = 19
+assertKindCode AGraphemeBoundary = 20
+assertKindCode ANotGraphemeBoundary = 21
+assertKindCode AWordBoundaryUax = 22
+assertKindCode ANotWordBoundaryUax = 23
+assertKindCode ASentenceBoundary = 24
+assertKindCode ANotSentenceBoundary = 25
+assertKindCode ACanonicalBoundary = 26
+assertKindCode ANotCanonicalBoundary = 27
+assertKindCode AUnitBoundary = 28
+assertKindCode ANotUnitBoundary = 29
 
 assertKindFromCode :: Int -> AssertKind
 assertKindFromCode 0 = AStartText
@@ -113,7 +124,20 @@ assertKindFromCode 13 = AWordEnd False
 assertKindFromCode 14 = AWordStartHalf True
 assertKindFromCode 15 = AWordStartHalf False
 assertKindFromCode 16 = AWordEndHalf True
-assertKindFromCode _ = AWordEndHalf False
+assertKindFromCode 17 = AWordEndHalf False
+assertKindFromCode 18 = AOrigBoundary
+assertKindFromCode 19 = ANotOrigBoundary
+assertKindFromCode 20 = AGraphemeBoundary
+assertKindFromCode 21 = ANotGraphemeBoundary
+assertKindFromCode 22 = AWordBoundaryUax
+assertKindFromCode 23 = ANotWordBoundaryUax
+assertKindFromCode 24 = ASentenceBoundary
+assertKindFromCode 25 = ANotSentenceBoundary
+assertKindFromCode 26 = ACanonicalBoundary
+assertKindFromCode 27 = ANotCanonicalBoundary
+assertKindFromCode 28 = AUnitBoundary
+assertKindFromCode 29 = ANotUnitBoundary
+assertKindFromCode _ = AEndText
 
 -- | A compiled character class: sorted ranges plus a 128-bit ASCII
 -- membership bitmap.
@@ -127,7 +151,7 @@ data Class = Class
 
 makeClass :: Ranges -> Class
 makeClass rs0 =
-  let rs = mergeRanges rs0
+  let rs = rangesPairs rs0
       bit c
         | any (\(lo, hi) -> c >= lo && c <= hi) rs = 1
         | otherwise = 0
@@ -183,11 +207,28 @@ data Program = Program
   , progGroupNames :: !(V.Vector (Maybe T.Text))
   , progAnchored :: !Bool
   , progNullable :: !Bool
-  , -- | Exact literal prefixes, when usable as a prefilter.
-    progPrefixes :: ![BS.ByteString]
-  , -- | First-byte set, when usable as a prefilter.
-    progFirstBytes :: ![Word8]
+  , -- | Exact literal prefixes over stream code points, when
+    -- usable as a prefilter.
+    progPrefixes :: ![[Word32]]
+  , -- | First stream code points of a match, when usable as
+    -- a prefilter.
+    progFirstCps :: ![Word32]
   , progLongest :: !Bool
+  , -- | Whether the input stream is canonically decomposed.
+    progCanonical :: !Bool
+  , -- | Whether grapheme boundary flags are needed.
+    progNeedsGrapheme :: !Bool
+  , -- | Whether UAX #29 word boundary flags are needed.
+    progNeedsWord :: !Bool
+  , -- | Whether UAX #29 sentence boundary flags are needed.
+    progNeedsSentence :: !Bool
+  , -- | Grapheme-cluster mode: start positions are restricted
+    -- to grapheme boundaries.
+    progGraphemeMode :: !Bool
+  , -- | Whether the DFA search layer may be used.
+    progDFA :: !Bool
+  , -- | Program counter of the 'IMatch' instruction.
+    progMatchPc :: !Int
   }
   deriving (Show)
 

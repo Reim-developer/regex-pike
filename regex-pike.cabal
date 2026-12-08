@@ -43,12 +43,32 @@ library
   other-modules:
     Text.Regex.Pike.AST
     Text.Regex.Pike.Compiler
+    Text.Regex.Pike.Compiler.Class
+    Text.Regex.Pike.Compiler.Fragment
+    Text.Regex.Pike.DFA
     Text.Regex.Pike.Error
     Text.Regex.Pike.Parser
     Text.Regex.Pike.Prefilter
     Text.Regex.Pike.Program
+    Text.Regex.Pike.Stream
+    Text.Regex.Pike.Transform
     Text.Regex.Pike.Unicode
-    Text.Regex.Pike.Unicode.Tables
+    Text.Regex.Pike.Unicode.Folding
+    Text.Regex.Pike.Unicode.Names
+    Text.Regex.Pike.Unicode.Normalization
+    Text.Regex.Pike.Unicode.Properties
+    Text.Regex.Pike.Unicode.Posix
+    Text.Regex.Pike.Unicode.Ranges
+    Text.Regex.Pike.Unicode.Segmentation
+    Text.Regex.Pike.Unicode.StringProperties
+    Text.Regex.Pike.Unicode.Tables.Core
+    Text.Regex.Pike.Unicode.Tables.Decode
+    Text.Regex.Pike.Unicode.Tables.Decomposition
+    Text.Regex.Pike.Unicode.Tables.Folding
+    Text.Regex.Pike.Unicode.Tables.Mappings
+    Text.Regex.Pike.Unicode.Tables.Names
+    Text.Regex.Pike.Unicode.Tables.Properties
+    Text.Regex.Pike.Unicode.Tables.Segmentation
     Text.Regex.Pike.Utf8
     Text.Regex.Pike.VM
   hs-source-dirs:  src
@@ -67,7 +87,9 @@ test-suite regex-pike-test
   type:            exitcode-stdio-1.0
   main-is:         Main.hs
   other-modules:
+    Fuzz
     Gen
+    Hostile
     Regressions
     Regressions.R001_ReversedProgramOrder
     Regressions.R002_StarLoopBack
@@ -85,10 +107,22 @@ test-suite regex-pike-test
     Regressions.R014_StarEntrySplit
     Regressions.R015_TemplateEmptyRef
     Regressions.R016_AsciiFoldClose
+    Regressions.R017_AutomatonEntryFallthrough
+    Regressions.R018_ComplementClassCompile
+    Regressions.R019_CanonicalBoundaries
+    Regressions.R020_DeterminizeCap
+    Regressions.R021_PropertyValueResolution
+    Regressions.R022_DfaEnvQuadratic
+    Regressions.R023_SegmentationRules
+    Regressions.R024_HangulComposition
+    Regressions.R025_StreamBuildQuadratic
+    Regressions.R026_DotHangulUnit
+    Regressions.R027_RepeatCountCap
   hs-source-dirs:  test
   build-depends:
     base,
     bytestring,
+    containers >= 0.6 && < 0.9,
     QuickCheck >= 2.14 && < 2.16,
     regex-pike,
     tasty >= 1.4 && < 1.6,
@@ -102,12 +136,13 @@ test-suite regex-pike-test
 executable differential
   import:          warnings
   main-is:         Differential.hs
-  other-modules:   Gen
+  other-modules:   Gen, OracleClient
   hs-source-dirs:  test
   build-depends:
     aeson >= 2.2 && < 2.3,
     base,
     bytestring,
+    containers >= 0.6 && < 0.9,
     process >= 1.6 && < 1.7,
     QuickCheck >= 2.14 && < 2.16,
     regex-pike,
@@ -116,20 +151,55 @@ executable differential
   default-language: Haskell2010
   default-extensions: OverloadedStrings
 
-executable bench-regex-pike
+executable differential-fullcase
   import:          warnings
+  main-is:         FullcaseDifferential.hs
+  other-modules:   Gen, OracleClient
+  hs-source-dirs:  test
+  build-depends:
+    aeson >= 2.2 && < 2.3,
+    base,
+    bytestring,
+    containers >= 0.6 && < 0.9,
+    process >= 1.6 && < 1.7,
+    QuickCheck >= 2.14 && < 2.16,
+    regex-pike,
+    text,
+    vector
+  default-language: Haskell2010
+  default-extensions: OverloadedStrings
+
+executable differential-canonical
+  import:          warnings
+  main-is:         CanonicalDifferential.hs
+  other-modules:   Gen, Reference
+  hs-source-dirs:  test
+  build-depends:
+    base,
+    bytestring,
+    containers >= 0.6 && < 0.9,
+    QuickCheck >= 2.14 && < 2.16,
+    regex-pike,
+    text,
+    vector
+  default-language: Haskell2010
+  default-extensions: OverloadedStrings
+
+benchmark regex-pike-bench
+  import:          warnings
+  type:            exitcode-stdio-1.0
   main-is:         Bench.hs
   hs-source-dirs:  bench
   build-depends:
     array >= 0.5 && < 0.6,
     base,
     bytestring,
+    criterion >= 1.6 && < 1.8,
     deepseq >= 1.4 && < 1.6,
     regex-base >= 0.94 && < 0.95,
     regex-pike,
     regex-tdfa >= 1.3 && < 1.4,
     text,
-    time >= 1.12 && < 1.15,
     vector
   default-language: Haskell2010
   default-extensions: OverloadedStrings

@@ -1,65 +1,58 @@
--- | Literal prefilter candidate scanning.
+-- | Literal prefilter candidate scanning over the stream.
 --
--- When a pattern has exact literal prefixes or a small first-byte
--- set, candidate start positions are located by byte scanning
--- (single-byte search delegates to the C @memchr@ behind
--- 'Data.ByteString.elemIndex') and verified with anchored VM runs.
--- The prefilter is sound by construction: every match begins with
--- one of the prefixes, respectively with a byte in the set, so no
--- match start is skipped.
+-- When a pattern has exact literal prefixes or a small
+-- first-code-point set, candidate start positions are
+-- located by scanning original boundaries and verified
+-- against the prefixes. The prefilter is sound by
+-- construction: every match begins at an original boundary
+-- with one of the prefixes, respectively with a code point
+-- in the set, so no match start is skipped.
 module Text.Regex.Pike.Prefilter
   ( findCandidate
   , isCandidateAt
   ) where
 
-import qualified Data.ByteString as BS
-import Data.Word (Word8)
+import qualified Data.IntSet as IntSet
+import Data.Word (Word32)
 
-import Text.Regex.Pike.Utf8 (isBoundary)
+import Text.Regex.Pike.Stream
+  ( Stream
+  , isOrigBoundary
+  , nextOrigBoundary
+  , stLen
+  , streamCpAt
+  )
 
--- | Whether a position is a candidate start: its first byte is
--- in the set and an exact prefix matches there (when prefixes
--- are given).
+-- | Whether a stream position is a candidate start: an
+-- original boundary whose first stream code point is in the
+-- set and matches an exact prefix when prefixes are given.
 isCandidateAt ::
-  [Word8] -> [BS.ByteString] -> BS.ByteString -> Int -> Bool
-isCandidateAt firstBytes prefixes input pos =
-  pos < BS.length input
-    && BS.index input pos `elem` firstBytes
-    && ( null prefixes
-           || any (\p -> p `BS.isPrefixOf` BS.drop pos input) prefixes
-       )
-
--- | Find the next candidate start at or after the given offset.
--- Arguments: first-byte set, exact prefixes (possibly empty),
--- input, start offset.
-findCandidate ::
-  [Word8] -> [BS.ByteString] -> BS.ByteString -> Int -> Maybe Int
-findCandidate firstBytes prefixes input start = go start
+  Stream -> IntSet.IntSet -> [[Word32]] -> Int -> Bool
+isCandidateAt st firstCps prefixes pos =
+  pos < stLen st
+    && isOrigBoundary st pos
+    && firstOk
+    && prefixOk
   where
-    go pos =
-      case nextBytePos pos of
-        Nothing -> Nothing
-        Just i
-          | isBoundary input i && prefixOk i -> Just i
-          | otherwise -> go (i + 1)
-    prefixOk i =
+    firstOk = case streamCpAt st pos of
+      Just cp -> IntSet.member (fromIntegral cp) firstCps
+      Nothing -> False
+    prefixOk =
       null prefixes
-        || any (\p -> p `BS.isPrefixOf` BS.drop i input) prefixes
-    nextBytePos pos
-      | length firstBytes <= 4 =
-          foldl
-            ( \best b ->
-                case BS.elemIndex b (BS.drop pos input) of
-                  Nothing -> best
-                  Just off ->
-                    let i = pos + off
-                     in Just (maybe i (min i) best)
-            )
-            Nothing
-            firstBytes
-      | otherwise = scan pos
-      where
-        scan i
-          | i >= BS.length input = Nothing
-          | BS.index input i `elem` firstBytes = Just i
-          | otherwise = scan (i + 1)
+        || any (\p -> prefixMatches p pos) prefixes
+    prefixMatches [] _ = True
+    prefixMatches (c : cs) p =
+      streamCpAt st p == Just c && prefixMatches cs (p + 1)
+
+-- | Find the next candidate start at or after a position,
+-- before the limit. Arguments: stream, first-code-point
+-- set, exact prefixes (possibly empty), start, limit.
+findCandidate ::
+  Stream -> IntSet.IntSet -> [[Word32]] -> Int -> Int -> Maybe Int
+findCandidate st firstCps prefixes start limit = go start
+  where
+    go pos
+      | pos >= limit = Nothing
+      | isCandidateAt st firstCps prefixes pos = Just pos
+      | isOrigBoundary st pos = go (nextOrigBoundary st pos)
+      | otherwise = go (nextOrigBoundary st pos)

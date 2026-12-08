@@ -63,27 +63,49 @@ module Text.Regex.Pike
   , errorMessage
     -- * Information
   , unicodeVersion
+  , caseFoldText
+  , graphemeClusters
   ) where
 
+import Control.Monad.ST (runST)
+import Control.Monad.ST.Unsafe (unsafeInterleaveST)
 import qualified Data.ByteString as BS
+import qualified Data.IntSet as IntSet
 import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
 import Data.Text.Encoding.Error (lenientDecode)
 import qualified Data.Vector as V
 
 import Text.Regex.Pike.AST (Flags (..), defaultFlags)
-import Text.Regex.Pike.Compiler (compileAst)
+import Text.Regex.Pike.Compiler (CompileParams (..), compileAst)
+import Text.Regex.Pike.DFA (DFAEnv, mkDFAEnv, searchWithDFA)
 import Text.Regex.Pike.Error
 import Text.Regex.Pike.Parser (parsePattern)
 import Text.Regex.Pike.Program (Program (..))
-import Text.Regex.Pike.Unicode (unicodeVersion)
-import Text.Regex.Pike.Utf8 (countCps, decodeAt, isBoundary, validateUtf8)
-import Text.Regex.Pike.VM (SearchMode (..), VMResult (..), runVM)
+import Text.Regex.Pike.Stream
+  ( Needs (..)
+  , Stream
+  , buildStream
+  , nextOrigBoundary
+  , stLen
+  , streamPosOfChar
+  )
+import Text.Regex.Pike.Transform (transformPattern)
+import Text.Regex.Pike.Unicode (fullFoldText, unicodeVersion)
+import Text.Regex.Pike.Unicode.Segmentation (graphemeBoundaries)
+import Text.Regex.Pike.Utf8 (countCps, isBoundary, validateUtf8)
+import Text.Regex.Pike.VM
+  ( SearchMode (..)
+  , VMResult (..)
+  , newVMWorkspace
+  , runVM
+  )
 
 -- | A compiled regular expression.
 data Regex = Regex
   { reProgram :: !Program
   , rePattern :: !T.Text
+  , reDFAEnv :: !DFAEnv
   }
 
 instance Show Regex where
@@ -91,7 +113,9 @@ instance Show Regex where
 
 -- | Compilation options.
 data Options = Options
-  { -- | Case-insensitive matching (simple case folding).
+  { -- | Case-insensitive matching. With
+    -- 'optFullCaseFolding' (the default) this is UAX #21
+    -- caseless matching: @(?i)strasse@ matches @straße@.
     optCaseInsensitive :: !Bool
   , -- | Multi-line mode: @^@ and @$@ match at line boundaries.
     optMultiLine :: !Bool
@@ -113,11 +137,30 @@ data Options = Options
     optUnicode :: !Bool
   , -- | Maximum compiled program size, in instructions.
     optMaxProgramSize :: !Int
+  , -- | Full case folding under case-insensitive matching
+    -- (UAX #21). When disabled, case-insensitive matching
+    -- uses simple case folding (the 0.1.0 behaviour).
+    optFullCaseFolding :: !Bool
+  , -- | Canonical-equivalence-insensitive matching: pattern
+    -- and text match up to canonical equivalence, so @å@
+    -- matches @a@ followed by a combining ring, in either
+    -- normalization form. Spans always refer to the
+    -- original text.
+    optCanonicalEquivalence :: !Bool
+  , -- | Grapheme-cluster mode (UTS #18 section 2.2.1):
+    -- matches begin and end on extended grapheme cluster
+    -- boundaries and dot matches a whole cluster.
+    optGraphemeClusters :: !Bool
   }
   deriving (Eq, Show)
 
--- | Default compilation options: Unicode mode on, every
--- other flag off, program-size cap 100000 instructions.
+-- | Default compilation options: Unicode mode on, full case
+-- folding and canonical equivalence on, every other flag
+-- off, program-size cap 1000000 instructions. The cap is a
+-- safety valve against pathological patterns; Unicode
+-- classes in canonical mode compile to segment automata
+-- with tens of thousands of instructions, so the default
+-- leaves ample room for them.
 defaultOptions :: Options
 defaultOptions =
   Options
@@ -129,7 +172,10 @@ defaultOptions =
     , optCRLF = False
     , optLongestMatch = False
     , optUnicode = True
-    , optMaxProgramSize = 100000
+    , optMaxProgramSize = 1000000
+    , optFullCaseFolding = True
+    , optCanonicalEquivalence = True
+    , optGraphemeClusters = False
     }
 
 optionsToFlags :: Options -> Flags
@@ -159,15 +205,28 @@ compileWith :: Options -> T.Text -> Either Error Regex
 compileWith opts pat = do
   let bytes = TE.encodeUtf8 pat
   (ast, groups, names) <- parsePattern (optionsToFlags opts) bytes
+  let (ast', canonical) =
+        transformPattern
+          (optFullCaseFolding opts)
+          (optCanonicalEquivalence opts)
+          (optGraphemeClusters opts)
+          ast
   prog <-
     compileAst
-      (optMaxProgramSize opts)
-      (optLongestMatch opts)
-      groups
-      names
-      (BS.length bytes)
-      ast
-  pure (Regex prog pat)
+      CompileParams
+        { cpCap = optMaxProgramSize opts
+        , cpLongest = optLongestMatch opts
+        , cpGroups = groups
+        , cpNames = names
+        , cpPatLen = BS.length bytes
+        , cpCanonical = canonical
+        , cpGraphemeMode = optGraphemeClusters opts
+        , cpDFA = True
+        , cpFullFold = optFullCaseFolding opts
+        , cpDepth = 0
+        }
+      ast'
+  pure (Regex prog pat (mkDFAEnv prog))
 
 -- | Compile a pattern from UTF-8 bytes.
 compileBytes :: Options -> BS.ByteString -> Either Error Regex
@@ -285,24 +344,40 @@ toMatch re input bytes res =
         , matchInputBytes = bytes
         }
 
+-- Build the input stream for a program.
+streamFor :: Program -> BS.ByteString -> Stream
+streamFor prog bytes =
+  buildStream
+    (progCanonical prog)
+    Needs
+      { needGrapheme = progNeedsGrapheme prog
+      , needWord = progNeedsWord prog
+      , needSentence = progNeedsSentence prog
+      }
+    bytes
+
+modeFor :: Program -> SearchMode
+modeFor prog
+  | progAnchored prog = Anchored
+  | not (null firstSet) =
+      Prefiltered (IntSet.fromList (map fromIntegral firstSet)) prefixes
+  | otherwise = Unanchored
+  where
+    prefixes = progPrefixes prog
+    firstSet
+      | not (null (progFirstCps prog)) = progFirstCps prog
+      | otherwise = [c | (c : _) <- prefixes]
+
 searchFrom ::
   Regex -> T.Text -> BS.ByteString -> Int -> Int -> Bool -> Maybe Match
-searchFrom re input bytes startB startC light =
-  toMatch re input bytes <$> runVM prog bytes startB startC mode light
-  where
-    prog = reProgram re
-    prefixes = progPrefixes prog
-    firstBs = progFirstBytes prog
-    mode
-      | progAnchored prog = Anchored
-      | not (null prefixes) =
-          Prefiltered
-            (foldl unionB [] (map firstByteOf prefixes))
-            prefixes
-      | not (null firstBs) = Prefiltered firstBs []
-      | otherwise = Unanchored
-    unionB a b = a ++ [x | x <- b, x `notElem` a]
-    firstByteOf p = maybe [] (\(b, _) -> [b]) (BS.uncons p)
+searchFrom re input bytes _startB startC light =
+  let prog = reProgram re
+      stream = streamFor prog bytes
+      startPos = streamPosOfChar stream startC
+      res = runST $ do
+        ws <- newVMWorkspace prog
+        fst <$> searchWithDFA ws (reDFAEnv re) prog stream startPos (modeFor prog) light
+   in toMatch re input bytes <$> res
 
 -- | Whether the pattern matches anywhere in the text.
 isMatch :: Regex -> T.Text -> Bool
@@ -331,26 +406,43 @@ find re input = searchFrom re input (TE.encodeUtf8 input) 0 0 False
 -- >>> map matchText (findAll re "a1 b2 c")
 -- ["a1","b2"]
 findAll :: Regex -> T.Text -> [Match]
-findAll re input = go 0 0 Nothing
+findAll re input = runST $ do
+  -- One VM workspace and one DFA environment serve the
+  -- whole scan; the list stays lazy through
+  -- 'unsafeInterleaveST'. The workspace is scratch space
+  -- with no observable state between searches, so sharing
+  -- it across interleaved steps is safe.
+  ws <- newVMWorkspace prog
+  go ws (reDFAEnv re) 0 Nothing
   where
     bytes = TE.encodeUtf8 input
-    go posB posC lastEnd =
-      case searchFrom re input bytes posB posC False of
-        Nothing -> []
-        Just m ->
-          let Span s e = matchSpan m
-              (_, ce) = matchCharSpan m
-              advance =
-                case decodeAt bytes e of
-                  Just (_, len) -> go (e + len) (ce + 1)
-                  Nothing -> const []
-           in if s == e && lastEnd == Just e
-                then advance lastEnd
-                else
-                  m :
-                    if s == e
-                      then advance (Just e)
-                      else go e ce (Just e)
+    prog = reProgram re
+    stream = streamFor prog bytes
+    mode = modeFor prog
+    go ws env pos lastEnd = unsafeInterleaveST $ do
+      (mres, env') <- searchWithDFA ws env prog stream pos mode False
+      case mres of
+        Nothing -> pure []
+        Just res -> do
+          let m = toMatch re input bytes res
+              s = case vmrStreamCaps res of
+                (x : _) -> x
+                [] -> 0
+              e = vmrStreamCaps res !! 1
+              advance
+                | e >= stLen stream = pure []
+                | otherwise = go ws env' (nextOrigBoundary stream e) lastEnd
+          if s == e && lastEnd == Just e
+            then advance
+            else do
+              rest <-
+                if s == e
+                  then
+                    if e >= stLen stream
+                      then pure []
+                      else go ws env' (nextOrigBoundary stream e) (Just e)
+                  else go ws env' e (Just e)
+              pure (m : rest)
 
 -- | All non-overlapping matches, strictly.
 findAll' :: Regex -> T.Text -> V.Vector Match
@@ -366,24 +458,31 @@ fullMatch :: Regex -> T.Text -> Maybe Match
 fullMatch re input =
   let bytes = TE.encodeUtf8 input
       prog = (reProgram re) {progLongest = True}
-   in case runVM prog bytes 0 0 Anchored False of
-        Just res ->
-          let m = toMatch re input bytes res
-           in if spanEnd (matchSpan m) == BS.length bytes
-                then Just m
-                else Nothing
-        Nothing -> Nothing
+      stream = streamFor prog bytes
+   in case runVM prog stream 0 (stLen stream) Anchored False of
+        Just res
+          | vmrStreamCaps res !! 1 == stLen stream ->
+              Just (toMatch re input bytes res)
+        _ -> Nothing
 
 -- | Match anchored at a byte offset. The offset must lie on a
 -- code-point boundary; otherwise the result is 'Nothing'.
 matchAt :: Regex -> T.Text -> Int -> Maybe Match
 matchAt re input offset =
   let bytes = TE.encodeUtf8 input
+      prog = reProgram re
+      stream = streamFor prog bytes
    in if offset < 0 || offset > BS.length bytes || not (isBoundary bytes offset)
         then Nothing
         else
           toMatch re input bytes
-            <$> runVM (reProgram re) bytes offset (countCps bytes 0 offset) Anchored False
+            <$> runVM
+              prog
+              stream
+              (streamPosOfChar stream (countCps bytes 0 offset))
+              (stLen stream)
+              Anchored
+              False
 
 -- | Find a match in UTF-8 bytes. Invalid UTF-8 is an error.
 findBytes :: Regex -> BS.ByteString -> Either Error (Maybe Match)
@@ -542,3 +641,26 @@ splitWith opts re input =
     applyLimit pieces = case soLimit opts of
       Just n | n > 0 -> take n pieces
       _ -> pieces
+
+-- | Full case folding of a text (UAX #21 caseless form).
+-- This is the case conversion of UTS #18 RL2.4: two texts
+-- are caselessly equal exactly when their foldings are
+-- canonically equivalent.
+--
+-- >>> caseFoldText "Straße"
+-- "strasse"
+caseFoldText :: T.Text -> T.Text
+caseFoldText = fullFoldText
+
+-- | Split a text into extended grapheme clusters (UAX #29).
+--
+-- >>> graphemeClusters "a\x0301b"
+-- ["a\x0301","b"]
+graphemeClusters :: T.Text -> [T.Text]
+graphemeClusters t =
+  [ T.take (e - s) (T.drop s t)
+  | (s, e) <- zip bounds (drop 1 bounds)
+  ]
+  where
+    cps = map (fromIntegral . fromEnum) (T.unpack t)
+    bounds = [i | (i, b) <- zip [0 ..] (graphemeBoundaries cps), b]
