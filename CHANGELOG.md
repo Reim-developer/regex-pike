@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.2.0 — 2026-12-08
+## 0.2.0 — 2026-12-09
 
 - UAX #21 caseless matching with full case folding
   (`optFullCaseFolding`, default on): `(?i)strasse` matches
@@ -30,6 +30,11 @@
 - Benchmarks migrated to criterion; performance.md
   regenerated from criterion output.
 - API reference moved to docs/api.md; README formalized.
+- Fixed: the lazy marker after a counted repetition in
+  x-mode (`(?x)a{3}?`) was parsed as an optional repetition
+  when whitespace separated the count from the marker.
+- Folded complement classes under canonical equivalence
+  compile in tens of milliseconds instead of seconds.
 
 ## 0.1.0 — 2026-12-08
 
