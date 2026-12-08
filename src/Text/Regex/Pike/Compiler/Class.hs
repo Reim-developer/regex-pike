@@ -24,7 +24,7 @@ module Text.Regex.Pike.Compiler.Class
 import qualified Data.Text as T
 import Data.Word (Word32)
 
-import Text.Regex.Pike.AST (ClassExpr (..), FoldMode (..))
+import Text.Regex.Pike.AST (ClassExpr (..), FoldMode (..), FragSegment (..))
 import Text.Regex.Pike.Compiler.Fragment
   ( Automaton
   , automatonBound
@@ -85,19 +85,27 @@ data ClassInfo = ClassInfo
   }
   deriving (Show)
 
--- | Resolve a class expression to ranges and string
--- alternatives. Arguments: the property-regex matcher, full
--- folding enabled, the expression, case-insensitive flag,
--- Unicode flag. Strings under negation or set operations
--- are rejected: their complement needs lookahead in normal
--- mode.
+-- | Resolve a class expression to ranges, string
+-- alternatives, and positive ranges. Arguments: the
+-- property-regex matcher, full folding enabled, the
+-- expression, case-insensitive flag, Unicode flag.
+-- Strings under negation or set operations are rejected:
+-- their complement needs lookahead in normal mode.
+--
+-- Positive ranges track which members reach the final
+-- set through positive leaves only (no negation). Under
+-- full case folding a positive member may match a span
+-- whose fold equals the member's fold (so @[ß]@ matches
+-- @ss@), while a member present only through negation
+-- matches single code points whose feed equals the
+-- member's fold (so @[^ſ]@ matches @ß@ but not @ss@).
 resolveClassExpr ::
   (T.Text -> T.Text -> Bool) ->
   Bool ->
   ClassExpr ->
   Bool ->
   Bool ->
-  Either Error (Ranges, [[Word32]])
+  Either Error (Ranges, [[Word32]], Ranges)
 resolveClassExpr matchRegex fullFold expr ci uni = go expr
   where
     foldLeaf rs
@@ -105,39 +113,65 @@ resolveClassExpr matchRegex fullFold expr ci uni = go expr
       | ci && uni = foldClose rs
       | ci = foldCloseAscii rs
       | otherwise = rs
-    go (CERanges rs) = Right (foldLeaf rs, [])
+    go (CERanges rs) = Right (foldLeaf rs, [], foldLeaf rs)
     go (CEProperty spec sp) = case lookupPropertyWith matchRegex spec of
-      Just rs -> Right (foldLeaf rs, [])
+      Just rs -> Right (foldLeaf rs, [], foldLeaf rs)
       Nothing
         | not (null (propertyRegexValues spec)) ->
             -- A valid value regex matching no property values
             -- denotes the empty set.
-            Right (emptyRanges, [])
+            Right (emptyRanges, [], emptyRanges)
         | otherwise -> Left (ParseError sp (BadProperty spec))
     go (CEPosix name neg) =
       case posixClass name of
         Just rs ->
-          Right (if neg then complementRanges (foldLeaf rs) else foldLeaf rs, [])
+          Right
+            ( if neg
+                then (complementRanges (foldLeaf rs), [], emptyRanges)
+                else (foldLeaf rs, [], foldLeaf rs)
+            )
         Nothing ->
           Left
             ( ParseError
                 (Span 0 0)
                 (BadProperty ("unrecognized POSIX character class: " <> name))
             )
-    go (CEString cps _) = Right (emptyRanges, [cps])
+    go (CEString cps _) = Right (emptyRanges, [cps], emptyRanges)
     go (CEUnion es) = do
       parts <- traverse go es
-      Right (mconcat (map fst parts), concatMap snd parts)
-    go (CEInter a b) = setOp intersectRanges a b
-    go (CEDiff a b) = setOp diffRanges a b
-    go (CESymDiff a b) = setOp symDiffRanges a b
+      Right
+        ( mconcat [rs | (rs, _, _) <- parts]
+        , concat [ss | (_, ss, _) <- parts]
+        , mconcat [ps | (_, _, ps) <- parts]
+        )
+    go (CEInter a b) =
+      setOp
+        intersectRanges
+        (\posA posB _ _ -> intersectRanges posA posB)
+        a
+        b
+    go (CEDiff a b) =
+      setOp
+        diffRanges
+        (\posA _ _ rsB -> diffRanges posA rsB)
+        a
+        b
+    go (CESymDiff a b) =
+      setOp
+        symDiffRanges
+        (\posA posB rsA rsB ->
+           mconcat [diffRanges posA rsB, diffRanges posB rsA])
+        a
+        b
     go (CENeg e) = do
-      (rs, strings) <- go e
-      rejectStrings strings (complementRanges rs, [])
-    setOp op a b = do
-      (rsA, stringsA) <- go a
-      (rsB, stringsB) <- go b
-      rejectStrings (stringsA ++ stringsB) (op rsA rsB, [])
+      (rs, strings, _) <- go e
+      rejectStrings strings (complementRanges rs, [], emptyRanges)
+    setOp op posOp a b = do
+      (rsA, stringsA, posA) <- go a
+      (rsB, stringsB, posB) <- go b
+      rejectStrings
+        (stringsA ++ stringsB)
+        (op rsA rsB, [], posOp posA posB rsA rsB)
     rejectStrings [] result = Right result
     rejectStrings _ _ =
       Left
@@ -165,10 +199,18 @@ firstSpan a b = case stringSpan a of
 
 -- | Build compilation data for a resolved class. Arguments:
 -- canonical stream, full folding enabled, case-insensitive
--- flag, Unicode flag, resolved ranges, string alternatives.
+-- flag, Unicode flag, resolved ranges, positive ranges,
+-- string alternatives.
 buildClassInfo ::
-  Bool -> Bool -> Bool -> Bool -> Ranges -> [[Word32]] -> ClassInfo
-buildClassInfo canonical fullFold ci uni ranges strings
+  Bool ->
+  Bool ->
+  Bool ->
+  Bool ->
+  Ranges ->
+  Ranges ->
+  [[Word32]] ->
+  ClassInfo
+buildClassInfo canonical fullFold ci uni ranges positiveRanges strings
   | not uni = exactInfo
   | otherwise = unicodeInfo
   where
@@ -237,7 +279,24 @@ buildClassInfo canonical fullFold ci uni ranges strings
             | m <- nonid
             , memberRanges ranges m
             ]
-          members = [m | (m, out) <- outs, length out > 1]
+          -- Positive members may match a span whose fold
+          -- equals the member's fold; members present only
+          -- through negation match single code points
+          -- whose feed equals the member's fold, so they
+          -- contribute singles preimages instead of
+          -- segment targets.
+          members =
+            [ m
+            | (m, out) <- outs
+            , length out > 1
+            , memberRanges positiveRanges m
+            ]
+          restricted =
+            [ out
+            | (m, out) <- outs
+            , length out > 1
+            , not (memberRanges positiveRanges m)
+            ]
           singleTargets = [t | (_, [t]) <- outs]
           targets0 =
             mkRanges
@@ -253,7 +312,18 @@ buildClassInfo canonical fullFold ci uni ranges strings
                     | ([t], rs) <- feedGroupList canonical
                     , memberRanges targets0 t
                     ]
+                  ++ concatMap rangesPairs restrictedSingles
               )
+          restrictedSingles =
+            [ rs
+            | out <- restricted
+            , (fs, rs) <- feedGroupList canonical
+            , feedMatchesSegments (seqSegments canonical out) fs
+            ]
+              ++ [ mkRanges [(c, c)]
+                 | out <- restricted
+                 , [FragSegment (Just c) []] <- [seqSegments canonical out]
+                 ]
           memberTargets =
             [ seqSegments canonical (pipelineCp pipe m) | m <- members ]
        in (singles, memberTargets)
@@ -286,6 +356,30 @@ buildClassInfo canonical fullFold ci uni ranges strings
 
 decompNonidRanges :: Ranges
 decompNonidRanges = mkRanges [(cp, cp) | cp <- decomposeNonidentity]
+
+-- | Whether one code point's feed exactly consumes the
+-- segments: the starter matches, marks are consumed as a
+-- multiset, and nothing is left over on either side.
+feedMatchesSegments :: [FragSegment] -> [Word32] -> Bool
+feedMatchesSegments segs feed = go (normalize segs) feed
+  where
+    normalize (FragSegment Nothing [] : rest) = normalize rest
+    normalize ss = ss
+    go [] [] = True
+    go [] (_ : _) = False
+    go _ [] = False
+    go (FragSegment starter marks : rest) (f : fs)
+      | Just f == starter =
+          go (normalize (FragSegment Nothing marks : rest)) fs
+      | starter == Nothing && f `elem` marks =
+          go (normalize (FragSegment Nothing (removeOne f marks) : rest)) fs
+      | starter == Nothing && null marks =
+          go (normalize rest) (f : fs)
+      | otherwise = False
+    removeOne _ [] = []
+    removeOne x (y : ys)
+      | x == y = ys
+      | otherwise = y : removeOne x ys
 
 -- Enumerate a range set known to be bounded (an intersection
 -- with a non-identity set).

@@ -168,7 +168,18 @@ genFoldAtom depth
   where
     genGroup = do
       inner <- genFoldAlt (depth - 1)
-      kind <- elements ["(", "(?:", "(?<g>", "(?P<h>"]
+      -- Python regex accepts duplicate group names where
+      -- Rust and regex-pike reject them; near-unique names
+      -- keep the FULLCASE differential on matching
+      -- semantics instead of that syntax divergence.
+      suffix <- chooseInt (0, 999999)
+      kind <-
+        elements
+          [ "("
+          , "(?:"
+          , "(?<g" <> T.pack (show suffix) <> ">"
+          , "(?P<h" <> T.pack (show suffix) <> ">"
+          ]
       pure (kind <> inner <> ")")
     genScoped = do
       flags <- elements ["i", "i", "-i", "is"]

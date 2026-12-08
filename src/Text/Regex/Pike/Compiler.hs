@@ -262,7 +262,7 @@ resolveClasses params matcher ast = do
       Map.fromList
         [((expr, ci, uni), ()) | (expr, ci, uni) <- collectClasses ast]
     resolveOne key@(expr, ci, uni) = do
-      (ranges, strings) <-
+      (ranges, strings, positiveRanges) <-
         resolveClassExpr matcher (cpFullFold params) expr ci uni
       let info =
             buildClassInfo
@@ -271,6 +271,7 @@ resolveClasses params matcher ast = do
               ci
               uni
               ranges
+              positiveRanges
               strings
       pure (key, info)
 

@@ -83,9 +83,7 @@ main = do
   putStrLn ("generated cases: " ++ show cases)
   putStrLn ("oracle-timeout skips: " ++ show (edgeSkips + skips))
   putStrLn ("divergences: " ++ show (length allDivs))
-  mapM_ (putStrLn . ("DIVERGENCE: " ++)) (take 40 allDivs)
-  when (length allDivs > 40) $
-    putStrLn ("... and " ++ show (length allDivs - 40) ++ " more")
+  mapM_ (putStrLn . ("DIVERGENCE: " ++)) allDivs
   if null allDivs then exitSuccess else exitFailure
 
 optInt :: [String] -> String -> Int -> Int
@@ -114,8 +112,23 @@ runCases hin hout = go (0 :: Int) [] 0
       go (i + 1) (divs ++ acc) (skips + if skipped then 1 else 0) rest
 
 runCase :: Handle -> Handle -> Int -> Case -> IO ([String], Bool)
-runCase hin hout i c = do
-  reply <- queryOracle hin hout i (casePattern c) (caseText c)
+runCase hin hout i c
+  -- Python regex FULLCASE folds with the Turkic T
+  -- mappings included (İ matches i, ı matches I, and
+  -- i̇ does not match İ), where UAX #21 caseless
+  -- matching uses the C and F mappings only (İ is i̇,
+  -- ı is ı). Cases touching U+0130 or U+0131 therefore
+  -- measure oracle deviation, not engine divergence,
+  -- and are skipped.
+  | T.any (\ch -> ch == '\x0130' || ch == '\x0131') (casePattern c)
+      || T.any (\ch -> ch == '\x0130' || ch == '\x0131') (caseText c) =
+      pure ([], True)
+  | otherwise = do
+      reply <- queryOracle hin hout i (casePattern c) (caseText c)
+      runCaseWithReply reply i c
+
+runCaseWithReply :: OracleReply -> Int -> Case -> IO ([String], Bool)
+runCaseWithReply reply i c = do
   -- The Python oracle backtracks and can time out on
   -- generated patterns; those cases are skipped, not
   -- divergences.

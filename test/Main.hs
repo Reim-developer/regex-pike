@@ -384,6 +384,12 @@ caselessTests =
     , expectSpan "(?i)ss" "ßs" (Just (0, 2))
     , expectSpan "(?i)ß" "sß" (Just (1, 3))
     , expectSpan "(?i)sss" "ßs" (Just (0, 3))
+    , expectSpan "(?i)İ" "i̇" (Just (0, 3))
+    , expectSpan "(?i)i̇" "İ" (Just (0, 2))
+    , expectSpan "(?i)İ" "i" Nothing
+    , expectSpan "(?i)ı" "I" Nothing
+    , expectSpan "(?i)I" "ı" Nothing
+    , expectSpan "(?i)ı" "ı" (Just (0, 2))
     , testCase "capture inside fold expansion" $ do
         re <- mustCompile "(?i)(ss)"
         case find re "ß" of

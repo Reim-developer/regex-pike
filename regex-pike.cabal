@@ -120,6 +120,7 @@ test-suite regex-pike-test
     Regressions.R027_RepeatCountCap
     Regressions.R028_RepeatCountSaturation
     Regressions.R029_PosixAscii
+    Regressions.R030_NegatedFoldClass
   hs-source-dirs:  test
   build-depends:
     base,
