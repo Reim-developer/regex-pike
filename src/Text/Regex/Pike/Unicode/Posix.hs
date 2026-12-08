@@ -1,10 +1,12 @@
 -- | POSIX and Perl character classes.
 --
--- POSIX classes (@[:alpha:]@) have ASCII definitions in
--- non-Unicode mode and the UTS #18 Annex C Unicode
--- definitions in Unicode mode. The Perl classes @\\d@,
--- @\\s@, and @\\w@ follow the same split. Word-character
--- tests back the @\\b@ assertions.
+-- Bracket POSIX classes (@[:alpha:]@) have ASCII
+-- definitions in every mode, matching Rust @regex@ and
+-- RE2; Unicode definitions are available through
+-- @\\p{...}@ properties. The Perl classes @\\d@, @\\s@,
+-- and @\\w@ are Unicode-aware in Unicode mode and ASCII
+-- otherwise. Word-character tests back the @\\b@
+-- assertions.
 module Text.Regex.Pike.Unicode.Posix
   ( posixClass
   , posixClassUnicode
@@ -90,7 +92,8 @@ posixClass name = case looseNormalize name of
   _ -> Nothing
 
 -- | Unicode POSIX classes (UTS #18 Annex C definitions), by
--- name. Used for @[:alpha:]@ in Unicode mode.
+-- name. Used only as a fallback for @\\p{...}@ values;
+-- bracket POSIX classes use 'posixClass'.
 posixClassUnicode :: T.Text -> Maybe Ranges
 posixClassUnicode name = case looseNormalize name of
   "alnum" -> unionRanges <$> binaryRanges "Alphabetic" <*> pure (mkRanges digitRanges)

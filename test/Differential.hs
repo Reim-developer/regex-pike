@@ -23,6 +23,7 @@ import qualified Data.IntSet as IntSet
 import Data.Maybe (fromMaybe)
 import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
+import Control.Exception (evaluate)
 import System.Environment (getArgs, lookupEnv)
 import System.Exit (exitFailure, exitSuccess)
 import System.IO (Handle, hClose, hFlush, hPutStrLn, stderr)
@@ -107,6 +108,11 @@ runCases hin hout = go (0 :: Int) []
         hPutStrLn stderr ("case " ++ show i)
         hFlush stderr
       divs <- runCase hin hout i c
+      -- Force the divergence strings now: left lazy, each
+      -- case's thunks retain its compiled program and match
+      -- lists in the accumulator, which grows without bound
+      -- over tens of thousands of cases.
+      _ <- evaluate (sum (map length divs))
       go (i + 1) (divs ++ acc) rest
 
 runCase :: Handle -> Handle -> Int -> Case -> IO [String]

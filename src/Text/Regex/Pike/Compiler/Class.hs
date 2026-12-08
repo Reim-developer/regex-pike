@@ -52,7 +52,7 @@ import Text.Regex.Pike.Unicode.Normalization
   , pipelineCp
   , pipelineNonidentity
   )
-import Text.Regex.Pike.Unicode.Posix (posixClass, posixClassUnicode)
+import Text.Regex.Pike.Unicode.Posix (posixClass)
 import Text.Regex.Pike.Unicode.Properties
   ( lookupPropertyWith
   , propertyRegexValues
@@ -115,7 +115,7 @@ resolveClassExpr matchRegex fullFold expr ci uni = go expr
             Right (emptyRanges, [])
         | otherwise -> Left (ParseError sp (BadProperty spec))
     go (CEPosix name neg) =
-      case (if uni then posixClassUnicode name else posixClass name) of
+      case posixClass name of
         Just rs ->
           Right (if neg then complementRanges (foldLeaf rs) else foldLeaf rs, [])
         Nothing ->
