@@ -346,7 +346,7 @@ parseCounted = do
         Just c
           | isDigit (cpChar c) -> do
               void advance
-              digits (min 1000000 (acc * 10 + fromIntegral (c - 48)))
+              digits (min (maxRepeatCount + 1) (acc * 10 + fromIntegral (c - 48)))
         _ -> pure acc
     closeCounted start = do
       mc <- peekCp

@@ -27,8 +27,9 @@ import qualified Regressions.R024_HangulComposition as R024
 import qualified Regressions.R025_StreamBuildQuadratic as R025
 import qualified Regressions.R026_DotHangulUnit as R026
 import qualified Regressions.R027_RepeatCountCap as R027
+import qualified Regressions.R028_RepeatCountSaturation as R028
 regressionTests :: TestTree
 regressionTests =
   testGroup
     "regressions"
-    [R001.tests, R002.tests, R003.tests, R004.tests, R005.tests, R006.tests, R007.tests, R008.tests, R009.tests, R010.tests, R011.tests, R012.tests, R013.tests, R014.tests, R015.tests, R016.tests, R017.tests, R018.tests, R019.tests, R020.tests, R021.tests, R022.tests, R023.tests, R024.tests, R025.tests, R026.tests, R027.tests]
+    [R001.tests, R002.tests, R003.tests, R004.tests, R005.tests, R006.tests, R007.tests, R008.tests, R009.tests, R010.tests, R011.tests, R012.tests, R013.tests, R014.tests, R015.tests, R016.tests, R017.tests, R018.tests, R019.tests, R020.tests, R021.tests, R022.tests, R023.tests, R024.tests, R025.tests, R026.tests, R027.tests, R028.tests]

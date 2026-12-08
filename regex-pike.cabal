@@ -118,6 +118,7 @@ test-suite regex-pike-test
     Regressions.R025_StreamBuildQuadratic
     Regressions.R026_DotHangulUnit
     Regressions.R027_RepeatCountCap
+    Regressions.R028_RepeatCountSaturation
   hs-source-dirs:  test
   build-depends:
     base,
