@@ -281,6 +281,11 @@ parseRepeat = do
 
 parseGreed :: P Greed
 parseGreed = do
+  -- The lazy marker binds to the quantifier just parsed.
+  -- In x-mode, whitespace between the quantifier and the
+  -- marker is ignored, as it is everywhere else: @{2} ?@
+  -- is the lazy @{2}?@, not an optional repeat.
+  skipX
   lazyMark <- optional (advanceIf 63)
   flags <- getFlags
   let base = case lazyMark of
