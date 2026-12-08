@@ -21,6 +21,8 @@ module Text.Regex.Pike.Compiler.Class
   , buildClassInfo
   ) where
 
+import Data.List (sort)
+import qualified Data.Map.Strict as Map
 import qualified Data.Text as T
 import Data.Word (Word32)
 
@@ -45,6 +47,7 @@ import Text.Regex.Pike.Unicode.Folding
   )
 import Text.Regex.Pike.Unicode.Normalization
   ( Pipeline (..)
+  , cccOf
   , decomposeCp
   , decomposeNonidentity
   , feedGroupList
@@ -317,13 +320,31 @@ buildClassInfo canonical fullFold ci uni ranges positiveRanges strings
           restrictedSingles =
             [ rs
             | out <- restricted
-            , (fs, rs) <- feedGroupList canonical
-            , feedMatchesSegments (seqSegments canonical out) fs
+            , rs <-
+                maybe
+                  []
+                  pure
+                  ( Map.lookup
+                      (segSignature (seqSegments canonical out))
+                      feedSigMap
+                  )
             ]
               ++ [ mkRanges [(c, c)]
                  | out <- restricted
                  , [FragSegment (Just c) []] <- [seqSegments canonical out]
                  ]
+          -- Feed groups indexed by segment signature: a
+          -- feed matches a segment sequence exactly when
+          -- segmenting the feed by combining class yields
+          -- the same (starter, marks multiset) sequence, so
+          -- restricted members resolve by lookup instead of
+          -- scanning every feed group per member.
+          feedSigMap =
+            Map.fromListWith
+              (<>)
+              [ (feedSignature fs, rs)
+              | (fs, rs) <- feedGroupList canonical
+              ]
           memberTargets =
             [ seqSegments canonical (pipelineCp pipe m) | m <- members ]
        in (singles, memberTargets)
@@ -357,29 +378,32 @@ buildClassInfo canonical fullFold ci uni ranges positiveRanges strings
 decompNonidRanges :: Ranges
 decompNonidRanges = mkRanges [(cp, cp) | cp <- decomposeNonidentity]
 
--- | Whether one code point's feed exactly consumes the
--- segments: the starter matches, marks are consumed as a
--- multiset, and nothing is left over on either side.
-feedMatchesSegments :: [FragSegment] -> [Word32] -> Bool
-feedMatchesSegments segs feed = go (normalize segs) feed
+-- | Segment signature of a feed sequence: segment the
+-- sequence by combining class (a new segment at each
+-- starter) and sort each segment's marks.
+feedSignature :: [Word32] -> [(Maybe Word32, [Word32])]
+feedSignature [] = []
+feedSignature (f0 : fs0)
+  | cccOf f0 == 0 = go (Just f0) [] fs0
+  | otherwise = go Nothing [f0] fs0
   where
-    normalize (FragSegment Nothing [] : rest) = normalize rest
-    normalize ss = ss
-    go [] [] = True
-    go [] (_ : _) = False
-    go _ [] = False
-    go (FragSegment starter marks : rest) (f : fs)
-      | Just f == starter =
-          go (normalize (FragSegment Nothing marks : rest)) fs
-      | starter == Nothing && f `elem` marks =
-          go (normalize (FragSegment Nothing (removeOne f marks) : rest)) fs
-      | starter == Nothing && null marks =
-          go (normalize rest) (f : fs)
-      | otherwise = False
-    removeOne _ [] = []
-    removeOne x (y : ys)
-      | x == y = ys
-      | otherwise = y : removeOne x ys
+    go starter marks [] = [(starter, sort marks)]
+    go starter marks (f : fs)
+      | cccOf f == 0 =
+          (starter, sort marks) : go (Just f) [] fs
+      | otherwise = go starter (f : marks) fs
+
+-- | Segment signature of a segment sequence: drop empty
+-- segments and sort each segment's marks. A feed consumes
+-- the segments exactly (starter match, marks as a
+-- multiset, nothing left over) exactly when the
+-- signatures agree.
+segSignature :: [FragSegment] -> [(Maybe Word32, [Word32])]
+segSignature segs =
+  [ (starter, sort marks)
+  | FragSegment starter marks <- segs
+  , not (starter == Nothing && null marks)
+  ]
 
 -- Enumerate a range set known to be bounded (an intersection
 -- with a non-identity set).
