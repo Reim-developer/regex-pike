@@ -32,7 +32,7 @@ module Text.Regex.Pike.DFA
 import Control.Monad.ST (ST)
 import Control.Monad.State.Strict (State, get, modify', runState)
 import Data.Bits (shiftL, testBit, xor, (.|.))
-import Data.List (sort)
+import Data.List (foldl', sort)
 import qualified Data.IntSet as IntSet
 import qualified Data.Map.Strict as Map
 import qualified Data.Vector as V

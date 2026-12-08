@@ -31,6 +31,7 @@ module Text.Regex.Pike.Compiler.Fragment
   ) where
 
 import Data.Bits (xor)
+import Data.List (foldl')
 import qualified Data.IntSet as IntSet
 import qualified Data.Map.Strict as Map
 import qualified Data.Set as Set
