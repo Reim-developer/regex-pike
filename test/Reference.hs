@@ -67,6 +67,15 @@ data Ctx = Ctx
   , ctxOrigCps :: [Word32]
   , ctxByteOffs :: [Int]
   , ctxGroups :: !Int
+  , -- | Cumulative stream-entry counts per original code
+    -- point: entry @k@ counts entries of code points
+    -- @[0,k)@.
+    ctxCounts :: V.Vector Int
+  , -- | One plus the greatest owner before each position.
+    ctxMaxBefore :: V.Vector Int
+  , -- | Whether each position is an original boundary (no
+    -- original code point straddles it).
+    ctxReportable :: V.Vector Bool
   }
 
 type Caps = Map.Map Int (Maybe (Int, Int))
@@ -78,11 +87,14 @@ refFindAll pat txt = do
   (ast, groups, _) <-
     either (const Nothing) Just (parsePattern defaultFlags (TE.encodeUtf8 pat))
   let origCps = map (fromIntegral . fromEnum) (T.unpack txt)
+      pieces = map decomposeCp origCps
       stream =
-        [ SCp d i
-        | (i, cp) <- zip [0 ..] origCps
-        , d <- decomposeCp cp
-        ]
+        canonicalOrder
+          [ SCp d i
+          | (i, seq') <- zip [0 ..] pieces
+          , d <- seq'
+          ]
+      owners = map scOrig stream
       ctx =
         Ctx
           { ctxStream = V.fromList stream
@@ -90,6 +102,35 @@ refFindAll pat txt = do
           , ctxOrigCps = origCps
           , ctxByteOffs = byteOffsets txt
           , ctxGroups = groups
+          , ctxCounts =
+              V.fromList (scanl (+) 0 (map length pieces))
+          , ctxMaxBefore =
+              V.fromList
+                (scanl (\acc o -> max acc (o + 1)) 0 owners)
+          , ctxReportable =
+              let firstIdx =
+                    V.accumulate
+                      min
+                      (V.replicate (length origCps) (length stream + 1))
+                      (V.fromList (zip owners [0 ..]))
+                  lastIdx =
+                    V.accumulate
+                      max
+                      (V.replicate (length origCps) (-1))
+                      (V.fromList (zip owners [0 ..]))
+                  lastAtFirst =
+                    V.accumulate
+                      max
+                      (V.replicate (length stream + 1) (-1))
+                      ( V.fromList
+                          [ (firstIdx V.! c, lastIdx V.! c)
+                          | c <- [0 .. length origCps - 1]
+                          ]
+                      )
+                  prefixMax = V.scanl max (-1) lastAtFirst
+               in V.generate
+                    (length stream + 1)
+                    (\p -> prefixMax V.! p < p)
           }
   if supportedAst ast
     then do
@@ -111,26 +152,48 @@ byteOffsets txt =
 toRefMatch :: Ctx -> (Int, Int, Caps) -> RefMatch
 toRefMatch ctx (s, e, caps) =
   RefMatch
-    { rmSpan = (byteAt s, byteAt e)
-    , rmCharSpan = (charAt s, charAt e)
+    { rmSpan = byteSpan (s, e)
+    , rmCharSpan = charSpan (s, e)
     , rmCaptures = [byteSpan <$> capOf i | i <- [0 .. ctxGroups ctx]]
     , rmCharCaptures = [charSpan <$> capOf i | i <- [0 .. ctxGroups ctx]]
     }
   where
     capOf 0 = Just (s, e)
     capOf i = Map.findWithDefault Nothing i caps
-    byteSpan (a, b) = (byteAt a, byteAt b)
-    charSpan (a, b) = (charAt a, charAt b)
-    charAt p
-      | p >= ctxLen ctx = length (ctxOrigCps ctx)
-      | otherwise = scOrig (ctxStream ctx V.! p)
-    byteAt p = ctxByteOffs ctx !! charAt p
+    charSpan (a, b)
+      | a >= b =
+          let k = ctxMaxBefore ctx V.! a in (k, k)
+      | otherwise =
+          let owners =
+                V.map scOrig (V.slice a (b - a) (ctxStream ctx))
+           in (V.minimum owners, V.maximum owners + 1)
+    byteSpan p =
+      let (lo, hi) = charSpan p
+       in (ctxByteOffs ctx !! lo, ctxByteOffs ctx !! hi)
 
+-- Place the combining marks of each normalization segment
+-- in canonical order (stable sort by combining class),
+-- mirroring the engine's stream construction.
+canonicalOrder :: [SCp] -> [SCp]
+canonicalOrder = concatMap orderSegment . segments
+  where
+    segments [] = []
+    segments (e : es)
+      | cccOf (scCp e) == 0 =
+          let (marks, rest) = span (\x -> cccOf (scCp x) /= 0) es
+           in (e : marks) : segments rest
+      | otherwise =
+          let (marks, rest) = span (\x -> cccOf (scCp x) /= 0) (e : es)
+           in marks : segments rest
+    orderSegment [] = []
+    orderSegment (e : es)
+      | cccOf (scCp e) == 0 = e : sortBy (comparing (cccOf . scCp)) es
+      | otherwise = sortBy (comparing (cccOf . scCp)) (e : es)
+
+-- An original boundary: no original code point has stream
+-- entries on both sides of the position.
 origBoundary :: Ctx -> Int -> Bool
-origBoundary ctx p =
-  p == 0
-    || p >= ctxLen ctx
-    || scOrig (ctxStream ctx V.! p) /= scOrig (ctxStream ctx V.! (p - 1))
+origBoundary ctx p = ctxReportable ctx V.! p
 
 canonicalBoundary :: Ctx -> Int -> Bool
 canonicalBoundary ctx p =
@@ -138,11 +201,25 @@ canonicalBoundary ctx p =
     || p >= ctxLen ctx
     || cccOf (scCp (ctxStream ctx V.! p)) == 0
 
+-- A canonical unit boundary: a canonical boundary that
+-- does not split a Hangul jamo sequence (V after L, or T
+-- after an L+V pair). A bare V does not chain to T.
+unitBoundary :: Ctx -> Int -> Bool
+unitBoundary ctx p = canonicalBoundary ctx p && not (hangulChain p)
+  where
+    cpAt i = scCp (ctxStream ctx V.! i)
+    hangulChain q
+      | q <= 0 || q >= ctxLen ctx = False
+      | isV (cpAt q) && isL (cpAt (q - 1)) = True
+      | isT (cpAt q) && isV (cpAt (q - 1)) && q >= 2 && isL (cpAt (q - 2)) = True
+      | otherwise = False
+    isL x = x >= 0x1100 && x < 0x1160
+    isV x = x >= 0x1160 && x < 0x11A8
+    isT x = x >= 0x11A8 && x < 0x1200
+
 nextOrigBoundary :: Ctx -> Int -> Int
-nextOrigBoundary ctx p
-  | p >= ctxLen ctx = ctxLen ctx
-  | origBoundary ctx (p + 1) = p + 1
-  | otherwise = nextOrigBoundary ctx (p + 1)
+nextOrigBoundary ctx p =
+  ctxCounts ctx V.! min (length (ctxOrigCps ctx)) (ctxMaxBefore ctx V.! p + 1)
 
 -- The matcher returns the remaining budget alongside the
 -- result so failed paths also consume budget.
@@ -277,7 +354,15 @@ matchRepeat ctx e mn mx greed count pos caps k budget
       | otherwise = matchAst ctx e pos caps next b
       where
         next p caps' b'
-          | p == pos = k p caps' b'
+          -- An iteration that makes no progress commits its
+          -- captures only while the minimum count is unmet
+          -- (Pike VM semantics: the loop-back thread of an
+          -- empty iteration is discarded once the minimum
+          -- is satisfied, so (a?)*b on "aab" keeps (1,2),
+          -- while (a?)+ on "" keeps (0,0)).
+          | p == pos && count >= mn = k p caps b'
+          | p == pos =
+              matchRepeat ctx e mn mx greed (count + 1) p caps' k b'
           | otherwise =
               matchRepeat ctx e mn mx greed (count + 1) p caps' k b'
 
@@ -403,5 +488,5 @@ matchDot ctx dotAll pos caps k budget
   where
     consume p
       | p >= ctxLen ctx = p
-      | origBoundary ctx p && canonicalBoundary ctx p = p
+      | unitBoundary ctx p = p
       | otherwise = consume (p + 1)
