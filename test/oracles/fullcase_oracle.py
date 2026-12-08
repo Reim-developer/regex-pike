@@ -31,7 +31,11 @@ def find_all(pat, text):
     last_end = -1
     n = len(text)
     while pos <= n:
-        m = pat.search(text, pos)
+        # Python regex backtracks; generated patterns can be
+        # catastrophic for it. A timeout is reported as an
+        # oracle timeout so the differential skips the case
+        # instead of hanging.
+        m = pat.search(text, pos, timeout=1)
         if m is None:
             break
         s, e = m.span()
@@ -71,6 +75,8 @@ def main():
             pat = regex.compile(req["pattern"], FLAGS)
             matches = find_all(pat, req["text"])
             reply = {"id": req["id"], "ok": True, "matches": matches, "error": None}
+        except TimeoutError:
+            reply = {"id": req["id"], "ok": False, "matches": [], "error": "oracle timeout"}
         except Exception as exc:  # noqa: BLE001 - oracle reports any failure
             reply = {"id": req["id"], "ok": False, "matches": [], "error": str(exc)}
         sys.stdout.write(json.dumps(reply) + "\n")

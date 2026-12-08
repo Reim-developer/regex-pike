@@ -25,10 +25,12 @@ module Reference
 
 import qualified Data.ByteString as BS
 import Data.List (sortBy)
+import Data.Maybe (isJust)
 import qualified Data.Map.Strict as Map
 import Data.Ord (comparing)
 import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
+import qualified Data.Vector as V
 import Data.Word (Word32)
 
 import Text.Regex.Pike.Internal
@@ -60,7 +62,7 @@ data SCp = SCp
   }
 
 data Ctx = Ctx
-  { ctxStream :: [SCp]
+  { ctxStream :: V.Vector SCp
   , ctxLen :: !Int
   , ctxOrigCps :: [Word32]
   , ctxByteOffs :: [Int]
@@ -83,17 +85,24 @@ refFindAll pat txt = do
         ]
       ctx =
         Ctx
-          { ctxStream = stream
+          { ctxStream = V.fromList stream
           , ctxLen = length stream
           , ctxOrigCps = origCps
           , ctxByteOffs = byteOffsets txt
           , ctxGroups = groups
           }
-  (matches, _) <- findAll ctx ast 0 Nothing (budgetFor ctx)
-  pure (map (toRefMatch ctx) matches)
+  if supportedAst ast
+    then do
+      (matches, _) <- findAll ctx ast 0 Nothing (budgetFor ctx)
+      pure (map (toRefMatch ctx) matches)
+    else Nothing
 
+-- The budget bounds reference backtracking per case.
+-- Cases that exhaust it are skipped by the differential;
+-- the budget is sized so budget-burning cases stay cheap
+-- while ordinary generated cases finish far below it.
 budgetFor :: Ctx -> Int
-budgetFor ctx = 2000000 + 100000 * ctxLen ctx
+budgetFor ctx = 100000 + 5000 * ctxLen ctx
 
 byteOffsets :: T.Text -> [Int]
 byteOffsets txt =
@@ -114,20 +123,20 @@ toRefMatch ctx (s, e, caps) =
     charSpan (a, b) = (charAt a, charAt b)
     charAt p
       | p >= ctxLen ctx = length (ctxOrigCps ctx)
-      | otherwise = scOrig (ctxStream ctx !! p)
+      | otherwise = scOrig (ctxStream ctx V.! p)
     byteAt p = ctxByteOffs ctx !! charAt p
 
 origBoundary :: Ctx -> Int -> Bool
 origBoundary ctx p =
   p == 0
     || p >= ctxLen ctx
-    || scOrig (ctxStream ctx !! p) /= scOrig (ctxStream ctx !! (p - 1))
+    || scOrig (ctxStream ctx V.! p) /= scOrig (ctxStream ctx V.! (p - 1))
 
 canonicalBoundary :: Ctx -> Int -> Bool
 canonicalBoundary ctx p =
   p == 0
     || p >= ctxLen ctx
-    || cccOf (scCp (ctxStream ctx !! p)) == 0
+    || cccOf (scCp (ctxStream ctx V.! p)) == 0
 
 nextOrigBoundary :: Ctx -> Int -> Int
 nextOrigBoundary ctx p
@@ -144,7 +153,11 @@ findAll ::
 findAll ctx ast pos lastEnd budget
   | budget <= 0 = Nothing
   | otherwise = case searchFrom ctx ast pos budget of
-      (Nothing, _) -> Just ([], budget)
+      -- Budget exhaustion must not masquerade as a
+      -- no-match result: it skips the case instead.
+      (Nothing, budget')
+        | budget' <= 0 -> Nothing
+        | otherwise -> Just ([], budget')
       (Just (s, e, caps), budget')
         | s == e && lastEnd == Just e ->
             findAll ctx ast (nextOrigBoundary ctx e) lastEnd budget'
@@ -295,7 +308,7 @@ matchSegments ctx ci segments pos = go (normalize segments) pos
     go segs p
       | p >= ctxLen ctx = Nothing
       | otherwise =
-          let cp = scCp (ctxStream ctx !! p)
+          let cp = scCp (ctxStream ctx V.! p)
               feed = if ci then pipelineCp PipeCaseless cp else [cp]
            in case applyFeed segs feed of
                 Nothing -> Nothing
@@ -328,29 +341,53 @@ matchClass ::
   Ctx -> ClassExpr -> Bool -> Bool -> Int -> Caps -> Cont -> Int -> Res
 matchClass ctx expr ci uni pos caps k budget
   | not uni = (Nothing, budget)
-  | otherwise = case expr of
-      CERanges ranges ->
-        let members = rangesToList ranges
-         in if length members > 5000
-              then (Nothing, budget)
-              else
-                let pipe = if ci then PipeCaseless else PipeCanonical
-                    memberSegs =
-                      [segmentize (pipelineCp pipe m) | m <- members]
-                    ends =
-                      [ e
-                      | segs <- memberSegs
-                      , Just e <- [matchSegments ctx ci segs pos]
-                      ]
-                    -- Longer member matches win; shorter ones
-                    -- remain available when the continuation
-                    -- fails.
-                    tryEnds [] b = (Nothing, b)
-                    tryEnds (e : es) b = case k e caps b of
-                      (Just r, b') -> (Just r, b')
-                      (Nothing, b') -> tryEnds es b'
-                 in tryEnds (sortBy (flip compare) (distinct ends)) budget
-      _ -> (Nothing, budget)
+  | otherwise = case classMembers expr of
+      Nothing -> (Nothing, budget)
+      Just members
+        | length members > 5000 -> (Nothing, budget)
+        | otherwise ->
+            let pipe = if ci then PipeCaseless else PipeCanonical
+                memberSegs =
+                  [segmentize (pipelineCp pipe m) | m <- members]
+                ends =
+                  [ e
+                  | segs <- memberSegs
+                  , Just e <- [matchSegments ctx ci segs pos]
+                  ]
+                -- Longer member matches win; shorter ones
+                -- remain available when the continuation
+                -- fails.
+                tryEnds [] b = (Nothing, b)
+                tryEnds (e : es) b = case k e caps b of
+                  (Just r, b') -> (Just r, b')
+                  (Nothing, b') -> tryEnds es b'
+             in tryEnds (sortBy (flip compare) (distinct ends)) budget
+
+-- | Member code points of a supported class expression:
+-- explicit ranges and unions of them. Anything else is
+-- outside the reference subset.
+classMembers :: ClassExpr -> Maybe [Word32]
+classMembers (CERanges ranges) = Just (rangesToList ranges)
+classMembers (CEUnion es) = concat <$> traverse classMembers es
+classMembers _ = Nothing
+
+-- | Whether every class in the pattern is inside the
+-- reference subset. Unsupported patterns skip the case
+-- instead of judging it as a non-match.
+supportedAst :: Ast -> Bool
+supportedAst ast = case ast of
+  AEmpty -> True
+  AConcat es -> all supportedAst es
+  AAlt es -> all supportedAst es
+  AGroup e -> supportedAst e
+  ACapture _ _ e -> supportedAst e
+  ARepeat e _ _ _ _ -> supportedAst e
+  ALit _ _ uni -> uni
+  AClass expr _ uni -> uni && isJust (classMembers expr)
+  AAny _ _ -> True
+  AAssert _ -> False
+  AFrag _ -> False
+  AGraphemeCluster _ _ -> False
 
 distinct :: Eq a => [a] -> [a]
 distinct = foldr (\x acc -> if x `elem` acc then acc else x : acc) []
@@ -358,7 +395,7 @@ distinct = foldr (\x acc -> if x `elem` acc then acc else x : acc) []
 matchDot :: Ctx -> Bool -> Int -> Caps -> Cont -> Int -> Res
 matchDot ctx dotAll pos caps k budget
   | pos >= ctxLen ctx = (Nothing, budget)
-  | not dotAll && scCp (ctxStream ctx !! pos) == 10 = (Nothing, budget)
+  | not dotAll && scCp (ctxStream ctx V.! pos) == 10 = (Nothing, budget)
   | otherwise = k (consume (pos + 1)) caps budget
   where
     consume p

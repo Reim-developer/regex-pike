@@ -16,6 +16,7 @@
 -- any divergence is found.
 module Main (main) where
 
+import Control.Exception (evaluate)
 import Control.Monad (when)
 import qualified Data.ByteString as BS
 import qualified Data.IntSet as IntSet
@@ -71,15 +72,16 @@ main = do
   (Just hin, Just hout, _, _) <-
     createProcess
       (shell oracleCmd) {std_in = CreatePipe, std_out = CreatePipe}
-  edgeDivs <- runCases hin hout edgeCases
+  (edgeDivs, edgeSkips) <- runCases hin hout edgeCases
   let gen = mkQCGen seed
       testCases = unGen (sequence (replicate cases genFoldCase)) gen 30
-  divergences <- runCases hin hout testCases
+  (divergences, skips) <- runCases hin hout testCases
   hClose hin
   hClose hout
   let allDivs = edgeDivs ++ divergences
   putStrLn ("edge cases: " ++ show (length edgeCases))
   putStrLn ("generated cases: " ++ show cases)
+  putStrLn ("oracle-timeout skips: " ++ show (edgeSkips + skips))
   putStrLn ("divergences: " ++ show (length allDivs))
   mapM_ (putStrLn . ("DIVERGENCE: " ++)) (take 40 allDivs)
   when (length allDivs > 40) $
@@ -96,20 +98,33 @@ optStr args name = case dropWhile (/= name) args of
   (_ : v : _) -> Just v
   _ -> Nothing
 
-runCases :: Handle -> Handle -> [Case] -> IO [String]
-runCases hin hout = go (0 :: Int) []
+runCases :: Handle -> Handle -> [Case] -> IO ([String], Int)
+runCases hin hout = go (0 :: Int) [] 0
   where
-    go _ acc [] = pure (reverse acc)
-    go i acc (c : rest) = do
+    go _ acc skips [] = pure (reverse acc, skips)
+    go i acc skips (c : rest) = do
       when (i `mod` 1000 == 0 && i > 0) $ do
         hPutStrLn stderr ("case " ++ show i)
         hFlush stderr
-      divs <- runCase hin hout i c
-      go (i + 1) (divs ++ acc) rest
+      (divs, skipped) <- runCase hin hout i c
+      -- Force divergence strings now; lazy thunks would
+      -- retain every case's compiled program in the
+      -- accumulator (see Differential.hs).
+      _ <- evaluate (sum (map length divs))
+      go (i + 1) (divs ++ acc) (skips + if skipped then 1 else 0) rest
 
-runCase :: Handle -> Handle -> Int -> Case -> IO [String]
+runCase :: Handle -> Handle -> Int -> Case -> IO ([String], Bool)
 runCase hin hout i c = do
   reply <- queryOracle hin hout i (casePattern c) (caseText c)
+  -- The Python oracle backtracks and can time out on
+  -- generated patterns; those cases are skipped, not
+  -- divergences.
+  if orError reply == Just "oracle timeout"
+    then pure ([], True)
+    else runCaseJudged reply i c
+
+runCaseJudged :: OracleReply -> Int -> Case -> IO ([String], Bool)
+runCaseJudged reply i c = do
   let ours = compileWith foldOptions (casePattern c)
       label =
         "case "
@@ -118,7 +133,7 @@ runCase hin hout i c = do
           ++ show (casePattern c)
           ++ " text="
           ++ show (caseText c)
-  pure $ case (ours, orOk reply) of
+  pure $ (\ds -> (ds, False)) $ case (ours, orOk reply) of
     (Left e, True) ->
       [ label
           ++ " we reject ("

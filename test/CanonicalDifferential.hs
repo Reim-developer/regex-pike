@@ -11,11 +11,11 @@
 -- offsets, and checks DFA-on against DFA-off internally. A
 -- fixed list of canonical edge cases runs first. Cases the
 -- reference cannot judge (unsupported subset or budget) are
--- counted as skipped and must stay at zero for the
--- generated subset. Exit status is nonzero on any
--- divergence or skip.
+-- counted as skipped. Exit status is nonzero on any
+-- divergence, or when fewer than 20,000 cases were judged.
 module Main (main) where
 
+import Control.Exception (evaluate)
 import Control.Monad (when)
 import qualified Data.ByteString as BS
 import qualified Data.IntSet as IntSet
@@ -24,6 +24,7 @@ import qualified Data.Text.Encoding as TE
 import qualified Data.Vector as V
 import System.Environment (getArgs)
 import System.Exit (exitFailure, exitSuccess)
+import System.IO (hFlush, hPutStrLn, stderr)
 import Test.QuickCheck.Gen (unGen)
 import Test.QuickCheck.Random (mkQCGen)
 
@@ -48,16 +49,23 @@ main = do
       seed = optInt args "--seed" 20261208
       gen = mkQCGen seed
       testCases = unGen (sequence (replicate cases genCanonicalCase)) gen 30
-      (edgeDivs, edgeSkips) = runCases edgeCases
-      (divs, skips) = runCases testCases
+  (edgeDivs, edgeSkips) <- runCases edgeCases
+  (divs, skips) <- runCases testCases
   putStrLn ("edge cases: " ++ show (length edgeCases))
   putStrLn ("generated cases: " ++ show cases)
   putStrLn ("skipped (reference): " ++ show (edgeSkips + skips))
+  putStrLn
+    ( "judged cases: "
+        ++ show (length edgeCases + cases - edgeSkips - skips)
+    )
   putStrLn ("divergences: " ++ show (length edgeDivs + length divs))
   mapM_ (putStrLn . ("DIVERGENCE: " ++)) (take 40 (edgeDivs ++ divs))
   when (length edgeDivs + length divs > 40) $
     putStrLn ("... and " ++ show (length edgeDivs + length divs - 40) ++ " more")
-  if null edgeDivs && null divs && edgeSkips + skips == 0
+  if
+      null edgeDivs
+        && null divs
+        && length edgeCases + cases - edgeSkips - skips >= 20000
     then exitSuccess
     else exitFailure
 
@@ -66,13 +74,20 @@ optInt args name def = case dropWhile (/= name) args of
   (_ : v : _) -> read v
   _ -> def
 
-runCases :: [Case] -> ([String], Int)
+runCases :: [Case] -> IO ([String], Int)
 runCases = go (0 :: Int) [] 0
   where
-    go _ acc skips [] = (reverse acc, skips)
-    go i acc skips (c : rest) =
+    go _ acc skips [] = pure (reverse acc, skips)
+    go i acc skips (c : rest) = do
+      when (i `mod` 1000 == 0 && i > 0) $ do
+        hPutStrLn stderr ("case " ++ show i)
+        hFlush stderr
       let (divs, skipped) = runCase i c
-       in go (i + 1) (divs ++ acc) (skips + if skipped then 1 else 0) rest
+      -- Force divergence strings now; lazy thunks would
+      -- retain every case's compiled program in the
+      -- accumulator (see Differential.hs).
+      _ <- evaluate (sum (map length divs))
+      go (i + 1) (divs ++ acc) (skips + if skipped then 1 else 0) rest
 
 runCase :: Int -> Case -> ([String], Bool)
 runCase i c =

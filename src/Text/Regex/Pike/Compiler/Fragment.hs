@@ -155,6 +155,62 @@ buildFragmentAutomaton canonical fd = case fd of
 maxAutomatonStates :: Int
 maxAutomatonStates = 20000
 
+-- | Feed-group indexes shared by every determinization:
+-- feed sequence to producing ranges, feed sequence to
+-- matched ranges, and head code point to feed sequences.
+feedGroupMaps ::
+  Bool ->
+  ( Map.Map [Word32] Ranges
+  , Map.Map [Word32] Ranges
+  , Map.Map Word32 [[Word32]]
+  )
+feedGroupMaps True = feedGroupMapsCanonical
+feedGroupMaps False = feedGroupMapsIdentity
+
+feedGroupMapsCanonical ::
+  ( Map.Map [Word32] Ranges
+  , Map.Map [Word32] Ranges
+  , Map.Map Word32 [[Word32]]
+  )
+feedGroupMapsCanonical = buildFeedGroupMaps True
+
+feedGroupMapsIdentity ::
+  ( Map.Map [Word32] Ranges
+  , Map.Map [Word32] Ranges
+  , Map.Map Word32 [[Word32]]
+  )
+feedGroupMapsIdentity = buildFeedGroupMaps False
+
+buildFeedGroupMaps ::
+  Bool ->
+  ( Map.Map [Word32] Ranges
+  , Map.Map [Word32] Ranges
+  , Map.Map Word32 [[Word32]]
+  )
+buildFeedGroupMaps canonical =
+  (feedGroups, feedRanges, feedsByHead)
+  where
+    feedGroups = Map.fromList (feedGroupList canonical)
+    feedRanges =
+      Map.fromList
+        [ (fs, rangesForFeed fs)
+        | fs <- Map.keys feedGroups
+        ]
+    feedsByHead =
+      Map.fromListWith
+        (++)
+        [ (h, [fs])
+        | fs@(h : _) <- Map.keys feedGroups
+        ]
+    rangesForFeed fs =
+      mkRanges
+        ( rangesPairs (Map.findWithDefault emptyRanges fs feedGroups)
+            ++ case fs of
+              [c]
+                | feedSeqOf canonical c == [c] -> [(c, c)]
+              _ -> []
+        )
+
 determinize ::
   Ord cfg =>
   (cfg -> Bool) ->
@@ -329,21 +385,11 @@ buildSegmentAutomaton mode ordered canonical targetLists =
     stepFeed cfg fs = foldl stepOne [cfg] fs
       where
         stepOne cfgs c = concatMap (\cfg' -> stepExact cfg' c) cfgs
-    feedGroups = Map.fromList (feedGroupList canonical)
-    -- Feed ranges and the by-head feed index are shared by
-    -- every determinization state; recomputing them per state
-    -- dominates FoldFull compilation of large classes.
-    feedRanges =
-      Map.fromList
-        [ (fs, rangesForFeed fs)
-        | fs <- Map.keys feedGroups
-        ]
-    feedsByHead =
-      Map.fromListWith
-        (++)
-        [ (h, [fs])
-        | fs@(h : _) <- Map.keys feedGroups
-        ]
+    -- Feed groups, feed ranges, and the by-head feed index
+    -- are shared top-level values (see feedGroupMaps):
+    -- rebuilding them per determinization dominated
+    -- FoldFull compilation of large classes.
+    (feedGroups, feedRanges, feedsByHead) = feedGroupMaps canonical
     rangesForFeed fs =
       mkRanges
         ( rangesPairs (Map.findWithDefault emptyRanges fs feedGroups)

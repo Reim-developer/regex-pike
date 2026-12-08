@@ -232,18 +232,13 @@ buildClassInfo canonical fullFold ci uni ranges strings
       let pipe = if canonical then PipeCaseless else PipeFold
           nonid = pipelineNonidentity pipe
           nonidRanges = mkRanges [(cp, cp) | cp <- nonid]
-          members =
-            [ m
+          outs =
+            [ (m, pipelineCp pipe m)
             | m <- nonid
             , memberRanges ranges m
-            , length (pipelineCp pipe m) > 1
             ]
-          singleTargets =
-            [ t
-            | m <- nonid
-            , memberRanges ranges m
-            , [t] <- [pipelineCp pipe m]
-            ]
+          members = [m | (m, out) <- outs, length out > 1]
+          singleTargets = [t | (_, [t]) <- outs]
           targets0 =
             mkRanges
               ( rangesPairs (diffRanges ranges nonidRanges)

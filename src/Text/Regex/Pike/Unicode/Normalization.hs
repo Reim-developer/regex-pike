@@ -235,21 +235,29 @@ foldCandidates = map fst fullFoldList
 -- the pipeline, which lets the compiler classify class
 -- members without enumerating whole range sets.
 pipelineNonidentity :: Pipeline -> [Word32]
-pipelineNonidentity pipe =
+pipelineNonidentity PipeIdentity = []
+pipelineNonidentity PipeCanonical = decomposeNonidentity
+pipelineNonidentity PipeFold = foldNonidentity
+pipelineNonidentity PipeCaseless = caselessNonidentity
+
+-- The non-identity sets are shared top-level values:
+-- recomputing them per class compilation dominated
+-- canonical-mode compile time.
+foldNonidentity :: [Word32]
+foldNonidentity =
+  [cp | cp <- foldCandidates, pipelineCp PipeFold cp /= [cp]]
+
+caselessNonidentity :: [Word32]
+caselessNonidentity =
   [ cp
-  | cp <- candidates
-  , pipelineCp pipe cp /= [cp]
+  | cp <- decomposeCandidates ++ foldCandidates
+  , pipelineCp PipeCaseless cp /= [cp]
   ]
-  where
-    candidates = case pipe of
-      PipeIdentity -> []
-      PipeCanonical -> decomposeCandidates
-      PipeFold -> foldCandidates
-      PipeCaseless -> decomposeCandidates ++ foldCandidates
 
 -- | Code points with a non-trivial canonical decomposition.
 decomposeNonidentity :: [Word32]
-decomposeNonidentity = pipelineNonidentity PipeCanonical
+decomposeNonidentity =
+  [cp | cp <- decomposeCandidates, pipelineCp PipeCanonical cp /= [cp]]
 
 -- | The sequence a stream code point feeds into a full-fold
 -- segment automaton: its caseless pipeline output on the
