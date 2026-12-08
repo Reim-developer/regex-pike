@@ -1,15 +1,18 @@
 cabal-version:      3.0
 name:               regex-pike
-version:            0.1.0
+version:            0.2.0
 synopsis:           Linear-time regular expressions (Pike VM) with leftmost-first semantics
 description:
   A pure-Haskell regular expression engine with a linear-time
   guarantee. Patterns use the RE2/Rust-@regex@ syntax class with
   leftmost-first (Perl-style) capture semantics, Unicode character
   classes, and match spans in both byte and code-point offsets.
-  Matching is a Pike VM (Thompson NFA simulation) and runs in
-  O(mn) time on every input; backreferences and lookaround are
-  rejected at compile time.
+  Matching is a Pike VM (Thompson NFA simulation) with a DFA
+  search layer and runs in O(mn) time on every input;
+  backreferences and lookaround are rejected at compile time.
+  Caseless matching implements UAX #21 full case folding, and
+  matching is insensitive to canonical equivalence with exact
+  span mapping (UTS #18 RL2.1 and RL2.4).
 license:            Apache-2.0
 license-file:       LICENSE
 author:             Scheherazade
@@ -24,9 +27,15 @@ tested-with:        GHC == 9.8.4
 extra-doc-files:    README.md
                     CHANGELOG.md
                     performance.md
+                    docs/api.md
                     NOTICE
 extra-source-files: scripts/fetch_ucd.py
                     scripts/gen_unicode.py
+                    data/ucd/CaseFolding.txt
+                    data/ucd/NormalizationTest.txt
+                    data/ucd/auxiliary/GraphemeBreakTest.txt
+                    data/ucd/auxiliary/SentenceBreakTest.txt
+                    data/ucd/auxiliary/WordBreakTest.txt
 
 source-repository head
   type:     git
@@ -125,6 +134,7 @@ test-suite regex-pike-test
     Regressions.R032_DotUnitOverconsume
     Regressions.R033_HangulUnitChain
     Regressions.R034_CanonicalMarkOrder
+    Regressions.R035_PrefilterBoundarySkip
   hs-source-dirs:  test
   build-depends:
     base,
@@ -260,4 +270,5 @@ executable example-errors
   build-depends:   base, regex-pike, text
   default-language: Haskell2010
   default-extensions: OverloadedStrings
+
 

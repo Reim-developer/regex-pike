@@ -34,8 +34,9 @@ import qualified Regressions.R031_ClassSinglesPriority as R031
 import qualified Regressions.R032_DotUnitOverconsume as R032
 import qualified Regressions.R033_HangulUnitChain as R033
 import qualified Regressions.R034_CanonicalMarkOrder as R034
+import qualified Regressions.R035_PrefilterBoundarySkip as R035
 regressionTests :: TestTree
 regressionTests =
   testGroup
     "regressions"
-    [R001.tests, R002.tests, R003.tests, R004.tests, R005.tests, R006.tests, R007.tests, R008.tests, R009.tests, R010.tests, R011.tests, R012.tests, R013.tests, R014.tests, R015.tests, R016.tests, R017.tests, R018.tests, R019.tests, R020.tests, R021.tests, R022.tests, R023.tests, R024.tests, R025.tests, R026.tests, R027.tests, R028.tests, R029.tests, R030.tests, R031.tests, R032.tests, R033.tests, R034.tests]
+    [R001.tests, R002.tests, R003.tests, R004.tests, R005.tests, R006.tests, R007.tests, R008.tests, R009.tests, R010.tests, R011.tests, R012.tests, R013.tests, R014.tests, R015.tests, R016.tests, R017.tests, R018.tests, R019.tests, R020.tests, R021.tests, R022.tests, R023.tests, R024.tests, R025.tests, R026.tests, R027.tests, R028.tests, R029.tests, R030.tests, R031.tests, R032.tests, R033.tests, R034.tests, R035.tests]

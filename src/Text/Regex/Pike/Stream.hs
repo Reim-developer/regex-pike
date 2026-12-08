@@ -377,11 +377,18 @@ streamPosOfChar st charIdx =
   VU.unsafeIndex (stOrigPos st) (max 0 (min (stOrigLen st) charIdx))
 {-# INLINE streamPosOfChar #-}
 
--- | The next original boundary strictly after a position, or
--- the stream length when none follows.
+-- | The next character boundary strictly after a position,
+-- or the stream length when none follows: the least
+-- entry-count position @C[k]@ greater than the position.
+-- (Under canonical reordering the entry-count position of
+-- the next untouched code point can lie ahead of the
+-- position, so it is not always @C[charPos+1]@.)
 nextOrigBoundary :: Stream -> Int -> Int
 nextOrigBoundary st pos =
-  streamPosOfChar st (charPosAt st pos + 1)
+  let k = charPosAt st pos
+   in if streamPosOfChar st k > pos
+        then streamPosOfChar st k
+        else streamPosOfChar st (k + 1)
 {-# INLINE nextOrigBoundary #-}
 
 -- | The original code-point span of a stream interval

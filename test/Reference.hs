@@ -219,7 +219,9 @@ unitBoundary ctx p = canonicalBoundary ctx p && not (hangulChain p)
 
 nextOrigBoundary :: Ctx -> Int -> Int
 nextOrigBoundary ctx p =
-  ctxCounts ctx V.! min (length (ctxOrigCps ctx)) (ctxMaxBefore ctx V.! p + 1)
+  let k = ctxMaxBefore ctx V.! p
+      at j = ctxCounts ctx V.! min (length (ctxOrigCps ctx)) j
+   in if at k > p then at k else at (k + 1)
 
 -- The matcher returns the remaining budget alongside the
 -- result so failed paths also consume budget.
