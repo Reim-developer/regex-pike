@@ -16,6 +16,7 @@ module Text.Regex.Pike.Internal
   , SearchMode (..)
   , FirstSet
   , mkFirstSet
+  , firstSetMember
   , LiteralInfo (..)
   , Needs (..)
   , Stream (..)
@@ -139,7 +140,7 @@ import Text.Regex.Pike.Compiler (CompileParams (..), compileAst)
 import Text.Regex.Pike.DFA (DFAEnv, mkDFAEnv, searchWithDFA)
 import Text.Regex.Pike.Error (Error)
 import Text.Regex.Pike.Parser (parsePattern)
-import Text.Regex.Pike.Prefilter (FirstSet, LiteralInfo (..), mkFirstSet)
+import Text.Regex.Pike.Prefilter (FirstSet, LiteralInfo (..), firstSetMember, mkFirstSet)
 import Text.Regex.Pike.Program
   ( Class
   , Inst (..)

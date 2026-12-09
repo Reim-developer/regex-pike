@@ -22,7 +22,7 @@ module Text.Regex.Pike.Prefilter
   , findCandidate
   ) where
 
-import Data.Bits ((.&.), shiftL, shiftR)
+import Data.Bits ((.&.), (.|.), shiftL, shiftR)
 import qualified Data.IntSet as IntSet
 import qualified Data.Vector.Unboxed as VU
 import Data.Word (Word32, Word64)
@@ -51,12 +51,12 @@ mkFirstSet cps =
   FirstSet
     { fsAsciiLo =
         foldr
-          (\c acc -> if c < 64 then acc + bit c else acc)
+          (\c acc -> if c < 64 then acc .|. bit c else acc)
           0
           cps
     , fsAsciiHi =
         foldr
-          (\c acc -> if c >= 64 && c < 128 then acc + bit (c - 64) else acc)
+          (\c acc -> if c >= 64 && c < 128 then acc .|. bit (c - 64) else acc)
           0
           cps
     , fsRest =
