@@ -19,7 +19,6 @@ module Main (main) where
 
 import Control.Monad (when)
 import qualified Data.ByteString as BS
-import qualified Data.IntSet as IntSet
 import Data.Maybe (fromMaybe)
 import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
@@ -42,6 +41,7 @@ import Text.Regex.Pike
 import Text.Regex.Pike.Internal
   ( Program (..)
   , SearchMode (..)
+  , mkFirstSet
   , Stream (..)
   , VMResult (..)
   , compileProgramWithDFA
@@ -160,7 +160,8 @@ checkInternal re c =
       let bytes = TE.encodeUtf8 (caseText c)
           viaApi = map toOracleMatch (findAll re (caseText c))
           dfaOff = directFindAll prog bytes (modeFor prog)
-          progNoPrefilter = prog {progPrefixes = [], progFirstCps = []}
+          progNoPrefilter =
+            prog {progPrefixes = [], progFirstCps = [], progLiteral = Nothing}
           prefilterOff =
             directFindAll progNoPrefilter bytes (modeFor progNoPrefilter)
        in ["DFA divergence" | dfaOff /= viaApi]
@@ -169,8 +170,8 @@ checkInternal re c =
 modeFor :: Program -> SearchMode
 modeFor prog
   | progAnchored prog = Anchored
-  | not (null firstSet) =
-      Prefiltered (IntSet.fromList (map fromIntegral firstSet)) prefixes
+  | not (null firstSet) || progLiteral prog /= Nothing =
+      Prefiltered (mkFirstSet firstSet) prefixes (progLiteral prog)
   | otherwise = Unanchored
   where
     prefixes = progPrefixes prog

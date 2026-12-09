@@ -29,7 +29,6 @@ module Main (main) where
 import Control.Exception (evaluate)
 import Control.Monad (when)
 import qualified Data.ByteString as BS
-import qualified Data.IntSet as IntSet
 import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
 import qualified Data.Vector as V
@@ -46,6 +45,7 @@ import Text.Regex.Pike.Internal
   ( Ast (..)
   , Program (..)
   , SearchMode (..)
+  , mkFirstSet
   , Stream (..)
   , VMResult (..)
   , compileProgramWithDFA
@@ -193,8 +193,8 @@ checkInternal re c =
 modeFor :: Program -> SearchMode
 modeFor prog
   | progAnchored prog = Anchored
-  | not (null firstSet) =
-      Prefiltered (IntSet.fromList (map fromIntegral firstSet)) prefixes
+  | not (null firstSet) || progLiteral prog /= Nothing =
+      Prefiltered (mkFirstSet firstSet) prefixes (progLiteral prog)
   | otherwise = Unanchored
   where
     prefixes = progPrefixes prog
