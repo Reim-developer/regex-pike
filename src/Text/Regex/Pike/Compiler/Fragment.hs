@@ -337,8 +337,17 @@ determinize isAccept step startCfgs = Automaton states 0 truncated
 
 -- ---------------------------------------------------------------- segment automata
 
--- (target, segment, marks still owed, starter consumed)
-type SegConfig = (Int, Int, [Word32], Bool)
+-- (remaining-segment suffix, marks still owed, starter
+-- consumed). Configurations carry the suffix of segments
+-- still to match rather than a target index: targets that
+-- share a suffix (Hangul syllables sharing vowel and tail
+-- jamo, classes sharing mark sets) produce identical
+-- configurations, so determinization merges their states
+-- instead of keeping one state chain per target. When the
+-- starter is consumed the suffix advances past the current
+-- segment, since the starter's identity no longer affects
+-- future behaviour.
+type SegConfig = (Int, [Word32], Bool)
 
 -- | Build a segment automaton over a list of targets, each
 -- a list of segments. Arguments: fold mode, ordered marks,
@@ -348,60 +357,83 @@ buildSegmentAutomaton ::
 buildSegmentAutomaton mode ordered canonical targetLists =
   determinize acceptConfig step startSet
   where
-    -- Targets are indexed constantly during determinization;
-    -- a vector keeps indexing O(1) when a complement class
-    -- carries thousands of targets.
-    targets = V.fromList (map V.fromList targetLists)
-    targetCount = V.length targets
-    segAt t i = V.unsafeIndex (V.unsafeIndex targets t) i
-    segCount t = V.length (V.unsafeIndex targets t)
+    -- Every suffix of every target, interned once:
+    -- configurations reference suffixes by id.
+    suffixMap =
+      Map.fromList
+        ( zip
+            (distinct (concatMap suffixesOf targetLists))
+            [0 ..]
+        )
+    suffixVec =
+      V.fromList
+        [ segs
+        | (segs, _) <-
+            sortBy (\(_, a) (_, b) -> compare a b) (Map.toList suffixMap)
+        ]
+    suffixesOf [] = [[]]
+    suffixesOf segs@(_ : rest) = segs : suffixesOf rest
+    suffixId segs = Map.findWithDefault 0 segs suffixMap
+    segsOf sid = V.unsafeIndex suffixVec sid
+    emptySid = suffixId []
     startSet :: [SegConfig]
     startSet =
-      [ normalizeConfig (t, 0, marksOf t 0, False)
-      | t <- [0 .. targetCount - 1]
+      [ normalizeConfig (suffixId segs, marksOf segs, False)
+      | segs <- targetLists
       ]
-    marksOf t i =
-      if i < segCount t then fragMarks (segAt t i) else []
+    marksOf (seg : _) = fragMarks seg
+    marksOf [] = []
     acceptConfig :: SegConfig -> Bool
-    acceptConfig (t, i, _, _) = i >= segCount t
+    acceptConfig (sid, _, _) = sid == emptySid
     normalizeConfig :: SegConfig -> SegConfig
-    normalizeConfig cfg@(t, i, owed, done)
-      | acceptConfig cfg = (t, i, [], True)
-      | not done && fragStarter (segAt t i) == Nothing =
-          normalizeConfig (t, i, owed, True)
-      | done && null owed = normalizeConfig (t, i + 1, marksOf t (i + 1), False)
+    normalizeConfig cfg@(sid, owed, done)
+      | acceptConfig cfg = (emptySid, [], True)
+      | not done = case segsOf sid of
+          (seg : rest)
+            | fragStarter seg == Nothing ->
+                normalizeConfig (suffixId rest, owed, True)
+          _ -> cfg
+      | null owed = normalizeConfig (sid, [], False)
       | otherwise = cfg
-    neededCps cfg@(t, i, owed, done)
+    neededCps cfg@(sid, owed, done)
       | acceptConfig cfg = []
-      | not done = case fragStarter (segAt t i) of
-          Just s -> [s]
-          Nothing -> []
+      | not done = case segsOf sid of
+          (seg : _) -> case fragStarter seg of
+            Just s -> [s]
+            Nothing -> []
+          [] -> []
       | ordered = take 1 owed
       | otherwise = distinct owed
-    stepExact cfg@(t, i, owed, done) c
+    stepExact cfg@(sid, owed, done) c
       | acceptConfig cfg = []
-      | not done = case fragStarter (segAt t i) of
-          Just s
-            | c == s -> [normalizeConfig (t, i, owed, True)]
-          _ -> []
+      | not done = case segsOf sid of
+          (seg : rest) -> case fragStarter seg of
+            Just s
+              | c == s ->
+                  [normalizeConfig (suffixId rest, owed, True)]
+            _ -> []
+          [] -> []
       | ordered = case owed of
           (m : rest)
-            | c == m -> [normalizeConfig (t, i, rest, True)]
+            | c == m -> [normalizeConfig (sid, rest, True)]
           _ -> []
-      | c `elem` owed = [normalizeConfig (t, i, removeOne c owed, True)]
+      | c `elem` owed = [normalizeConfig (sid, removeOne c owed, True)]
       | otherwise = []
-    stepSimple cfg@(t, i, owed, done) f
+    stepSimple cfg@(sid, owed, done) f
       | acceptConfig cfg = []
-      | not done = case fragStarter (segAt t i) of
-          Just s
-            | foldChar s == f -> [normalizeConfig (t, i, owed, True)]
-          _ -> []
+      | not done = case segsOf sid of
+          (seg : rest) -> case fragStarter seg of
+            Just s
+              | foldChar s == f ->
+                  [normalizeConfig (suffixId rest, owed, True)]
+            _ -> []
+          [] -> []
       | ordered = case owed of
           (m : rest)
-            | foldChar m == f -> [normalizeConfig (t, i, rest, True)]
+            | foldChar m == f -> [normalizeConfig (sid, rest, True)]
           _ -> []
       | otherwise =
-          [ normalizeConfig (t, i, removeOne m owed, True)
+          [ normalizeConfig (sid, removeOne m owed, True)
           | m <- distinct owed
           , foldChar m == f
           ]
@@ -495,9 +527,11 @@ distinct = Set.toList . Set.fromList
 
 -- ---------------------------------------------------------------- exact automata
 
--- (target, position, chosen alternative and offset in its
--- stream sequence)
-type ExactConfig = (Int, Int, Maybe (Word32, Int))
+-- (remaining-position suffix, chosen alternative and
+-- offset in its stream sequence). As with segment
+-- configurations, targets sharing a suffix share
+-- configurations.
+type ExactConfig = (Int, Maybe (Word32, Int))
 
 -- | Build an exact-code-point automaton over targets, each a
 -- list of positions with acceptable original code points.
@@ -508,32 +542,48 @@ buildExactAutomaton :: Bool -> [[[Word32]]] -> Automaton
 buildExactAutomaton canonical targetLists =
   determinize acceptConfig step startSet
   where
-    targets = V.fromList (map V.fromList targetLists)
+    suffixMap =
+      Map.fromList
+        ( zip
+            (distinct (concatMap suffixesOf targetLists))
+            [0 ..]
+        )
+    suffixVec =
+      V.fromList
+        [ positions
+        | (positions, _) <-
+            sortBy (\(_, a) (_, b) -> compare a b) (Map.toList suffixMap)
+        ]
+    suffixesOf [] = [[]]
+    suffixesOf positions@(_ : rest) = positions : suffixesOf rest
+    suffixId positions = Map.findWithDefault 0 positions suffixMap
+    positionsOf sid = V.unsafeIndex suffixVec sid
+    emptySid = suffixId []
     seqOf alt = if canonical then decomposeCp alt else [alt]
     startSet :: [ExactConfig]
     startSet =
-      [ normalizeConfig (t, 0, Nothing)
-      | t <- [0 .. V.length targets - 1]
+      [ normalizeConfig (suffixId positions, Nothing)
+      | positions <- targetLists
       ]
     acceptConfig :: ExactConfig -> Bool
-    acceptConfig (t, pos, _) =
-      pos >= V.length (V.unsafeIndex targets t)
+    acceptConfig (sid, _) = sid == emptySid
     normalizeConfig :: ExactConfig -> ExactConfig
-    normalizeConfig cfg@(t, pos, malt)
-      | acceptConfig cfg = (t, pos, Nothing)
+    normalizeConfig cfg@(sid, malt)
+      | acceptConfig cfg = (emptySid, Nothing)
       | otherwise = case malt of
           Just (alt, off)
             | off >= length (seqOf alt) ->
-                normalizeConfig (t, pos + 1, Nothing)
+                normalizeConfig
+                  (suffixId (drop 1 (positionsOf sid)), Nothing)
           _ -> cfg
-    stepConfig cfg@(t, pos, malt) x
+    stepConfig cfg@(sid, malt) x
       | acceptConfig cfg = []
       | otherwise = case malt of
           Nothing ->
             [ ( AOrigBoundary
-              , normalizeConfig (t, pos, Just (alt, 1))
+              , normalizeConfig (sid, Just (alt, 1))
               )
-            | alt <- V.unsafeIndex (V.unsafeIndex targets t) pos
+            | alt <- headOr [] (positionsOf sid)
             , case seqOf alt of
                 (h : _) -> h == x
                 [] -> False
@@ -543,16 +593,18 @@ buildExactAutomaton canonical targetLists =
              in if off < length seq' && seq' !! off == x
                   then
                     [ ( ANotOrigBoundary
-                      , normalizeConfig (t, pos, Just (alt, off + 1))
+                      , normalizeConfig (sid, Just (alt, off + 1))
                       )
                     ]
                   else []
-    nextCps cfg@(t, pos, malt)
+    headOr _ (h : _) = h
+    headOr d [] = d
+    nextCps cfg@(sid, malt)
       | acceptConfig cfg = []
       | otherwise = case malt of
           Nothing ->
             [ h
-            | alt <- V.unsafeIndex (V.unsafeIndex targets t) pos
+            | alt <- headOr [] (positionsOf sid)
             , (h : _) <- [seqOf alt]
             ]
           Just (alt, off) ->

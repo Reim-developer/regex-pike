@@ -139,7 +139,7 @@ data FoldMode
     -- feeding their full fold sequences into the segment
     -- automaton (UAX #21 composition boundaries).
     FoldFull
-  deriving (Eq, Show)
+  deriving (Eq, Ord, Show)
 
 -- | One normalization segment of a fragment: an optional
 -- starter and its combining marks in canonical order.
@@ -147,7 +147,7 @@ data FragSegment = FragSegment
   { fragStarter :: !(Maybe Word32)
   , fragMarks :: ![Word32]
   }
-  deriving (Eq, Show)
+  deriving (Eq, Ord, Show)
 
 -- | A transformed literal run (see
 -- "Text.Regex.Pike.Transform").
@@ -161,7 +161,7 @@ data FragData
     -- position lists the acceptable original code points
     -- (ASCII case orbit when case-insensitive).
     FragExact ![[Word32]]
-  deriving (Eq, Show)
+  deriving (Eq, Ord, Show)
 
 -- | The pattern abstract syntax tree produced by the
 -- parser and rewritten by the transform.
