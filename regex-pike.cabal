@@ -141,6 +141,7 @@ test-suite regex-pike-test
     Regressions.R039_SegmentSuffixMarks
     Regressions.R040_DfaCacheSizeQuadratic
     Regressions.R041_CounterSemantics
+    Regressions.R042_FragmentSuffixInterning
     Regressions.R043_LazyCounterMaxLoop
     Regressions.R044_LiteralScanQuadratic
     Regressions.R045_FirstSetDuplicates

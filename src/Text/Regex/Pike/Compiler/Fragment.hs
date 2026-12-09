@@ -33,10 +33,10 @@ module Text.Regex.Pike.Compiler.Fragment
   ) where
 
 import Data.Bits (xor)
-import Data.List (sortBy)
 #if !MIN_VERSION_base(4,20,0)
 import Data.List (foldl')
 #endif
+import qualified Data.IntMap.Strict as IntMap
 import qualified Data.IntSet as IntSet
 import qualified Data.Map.Strict as Map
 import qualified Data.Set as Set
@@ -249,26 +249,29 @@ determinize isAccept step startCfgs = Automaton states 0 truncated
     (startState, intern0) = internAll (Map.empty, Map.empty) startCfgs
     (states, truncated) =
       build
-        (Map.singleton (stateKey startState) [(startState, 0)])
+        (IntMap.singleton (stateKey startState) [(startState, 0)])
         1
         [startState]
         []
         []
         intern0
-    -- States are keyed by (size, hash) buckets: comparing
-    -- large configuration sets lexicographically on every
-    -- map lookup dominates determinization for classes with
+    -- States are keyed by hash buckets: comparing large
+    -- configuration sets lexicographically on every map
+    -- lookup dominates determinization for classes with
     -- thousands of targets.
     stateKey set =
-      ( IntSet.size set
-      , IntSet.foldl' (\h i -> (h * 1099511628211) `xor` i) 1469598103934665603 set
-      )
+      let (size, hash) =
+            IntSet.foldl'
+              (\(sz, h) i -> (sz + 1, (h * 1099511628211) `xor` i))
+              (0, 1469598103934665603)
+              set
+       in hash * 31 + size
     lookupState ids set =
-      case Map.lookup (stateKey set) ids of
+      case IntMap.lookup (stateKey set) ids of
         Nothing -> Nothing
         Just bucket -> lookup set bucket
     insertState ids set i =
-      Map.insertWith (++) (stateKey set) [(set, i)] ids
+      IntMap.insertWith (++) (stateKey set) [(set, i)] ids
     internAll intern cfgs = foldl' internStep (IntSet.empty, intern) cfgs
       where
         internStep (!set, !intern') cfg =
@@ -335,6 +338,41 @@ determinize isAccept step startCfgs = Automaton states 0 truncated
           , Transition ranges guard targetId : transRev
           )
 
+-- Intern every suffix of every target list by cons
+-- structure: suffix id 0 is the empty suffix, and every
+-- other suffix id is keyed by (head item, tail suffix
+-- id), assigned bottom-up. Key comparisons are O(1) in
+-- the suffix length, so interning n suffixes costs
+-- O(n log n); keying suffixes by the lists themselves
+-- made compilation quadratic in the fragment length.
+-- Returns the start suffix id of each target, the head
+-- item of each suffix id, and the tail suffix id of
+-- each suffix id.
+internSuffixes ::
+  Ord a => [[a]] -> ([Int], V.Vector (Maybe a), V.Vector Int)
+internSuffixes targetLists =
+  (reverse startIdsRev, headsVec, tailsVec)
+  where
+    (startIdsRev, _, entriesRev) =
+      foldl' addTarget ([], Map.empty, []) targetLists
+    entries = reverse entriesRev
+    headsVec =
+      V.fromList (Nothing : [Just item | (_, item, _) <- entries])
+    tailsVec = V.fromList (0 : [t | (_, _, t) <- entries])
+    addTarget (starts, table, entriesRev') items =
+      let (sid, table', entriesRev'') =
+            foldl' internStep (0, table, entriesRev') (reverse items)
+       in (sid : starts, table', entriesRev'')
+    internStep (tailId, table, entriesRev') item =
+      case Map.lookup (item, tailId) table of
+        Just i -> (i, table, entriesRev')
+        Nothing ->
+          let i = Map.size table + 1
+           in ( i
+              , Map.insert (item, tailId) i table
+              , (i, item, tailId) : entriesRev'
+              )
+
 -- ---------------------------------------------------------------- segment automata
 
 -- (remaining-segment suffix, marks still owed, starter
@@ -358,61 +396,50 @@ buildSegmentAutomaton mode ordered canonical targetLists =
   determinize acceptConfig step startSet
   where
     -- Every suffix of every target, interned once:
-    -- configurations reference suffixes by id.
-    suffixMap =
-      Map.fromList
-        ( zip
-            (distinct (concatMap suffixesOf targetLists))
-            [0 ..]
-        )
-    suffixVec =
-      V.fromList
-        [ segs
-        | (segs, _) <-
-            sortBy (\(_, a) (_, b) -> compare a b) (Map.toList suffixMap)
-        ]
-    suffixesOf [] = [[]]
-    suffixesOf segs@(_ : rest) = segs : suffixesOf rest
-    suffixId segs = Map.findWithDefault 0 segs suffixMap
-    segsOf sid = V.unsafeIndex suffixVec sid
-    emptySid = suffixId []
+    -- configurations reference suffixes by id and advance
+    -- through the head/tail vectors.
+    (startIds, segHeads, segTails) = internSuffixes targetLists
+    emptySid = 0
+    headSeg sid = V.unsafeIndex segHeads sid
+    tailSid sid = V.unsafeIndex segTails sid
     startSet :: [SegConfig]
     startSet =
-      [ normalizeConfig (suffixId segs, marksOf segs, False)
-      | segs <- targetLists
+      [ normalizeConfig (sid, marksOfSid sid, False)
+      | sid <- startIds
       ]
-    marksOf (seg : _) = fragMarks seg
-    marksOf [] = []
+    marksOfSid sid = case headSeg sid of
+      Just seg -> fragMarks seg
+      Nothing -> []
     acceptConfig :: SegConfig -> Bool
     acceptConfig (sid, owed, _) = sid == emptySid && null owed
     normalizeConfig :: SegConfig -> SegConfig
     normalizeConfig cfg@(sid, owed, done)
       | acceptConfig cfg = (emptySid, [], True)
-      | not done = case segsOf sid of
-          (seg : rest)
+      | not done = case headSeg sid of
+          Just seg
             | fragStarter seg == Nothing ->
-                normalizeConfig (suffixId rest, owed, True)
+                normalizeConfig (tailSid sid, owed, True)
           _ -> cfg
-      | null owed = normalizeConfig (sid, marksOf (segsOf sid), False)
+      | null owed = normalizeConfig (sid, marksOfSid sid, False)
       | otherwise = cfg
     neededCps cfg@(sid, owed, done)
       | acceptConfig cfg = []
-      | not done = case segsOf sid of
-          (seg : _) -> case fragStarter seg of
+      | not done = case headSeg sid of
+          Just seg -> case fragStarter seg of
             Just s -> [s]
             Nothing -> []
-          [] -> []
+          Nothing -> []
       | ordered = take 1 owed
       | otherwise = distinct owed
     stepExact cfg@(sid, owed, done) c
       | acceptConfig cfg = []
-      | not done = case segsOf sid of
-          (seg : rest) -> case fragStarter seg of
+      | not done = case headSeg sid of
+          Just seg -> case fragStarter seg of
             Just s
               | c == s ->
-                  [normalizeConfig (suffixId rest, owed, True)]
+                  [normalizeConfig (tailSid sid, owed, True)]
             _ -> []
-          [] -> []
+          Nothing -> []
       | ordered = case owed of
           (m : rest)
             | c == m -> [normalizeConfig (sid, rest, True)]
@@ -421,13 +448,13 @@ buildSegmentAutomaton mode ordered canonical targetLists =
       | otherwise = []
     stepSimple cfg@(sid, owed, done) f
       | acceptConfig cfg = []
-      | not done = case segsOf sid of
-          (seg : rest) -> case fragStarter seg of
+      | not done = case headSeg sid of
+          Just seg -> case fragStarter seg of
             Just s
               | foldChar s == f ->
-                  [normalizeConfig (suffixId rest, owed, True)]
+                  [normalizeConfig (tailSid sid, owed, True)]
             _ -> []
-          [] -> []
+          Nothing -> []
       | ordered = case owed of
           (m : rest)
             | foldChar m == f -> [normalizeConfig (sid, rest, True)]
@@ -542,28 +569,17 @@ buildExactAutomaton :: Bool -> [[[Word32]]] -> Automaton
 buildExactAutomaton canonical targetLists =
   determinize acceptConfig step startSet
   where
-    suffixMap =
-      Map.fromList
-        ( zip
-            (distinct (concatMap suffixesOf targetLists))
-            [0 ..]
-        )
-    suffixVec =
-      V.fromList
-        [ positions
-        | (positions, _) <-
-            sortBy (\(_, a) (_, b) -> compare a b) (Map.toList suffixMap)
-        ]
-    suffixesOf [] = [[]]
-    suffixesOf positions@(_ : rest) = positions : suffixesOf rest
-    suffixId positions = Map.findWithDefault 0 positions suffixMap
-    positionsOf sid = V.unsafeIndex suffixVec sid
-    emptySid = suffixId []
+    (startIds, posHeads, posTails) = internSuffixes targetLists
+    emptySid = 0
+    headAlts sid = case V.unsafeIndex posHeads sid of
+      Just alts -> alts
+      Nothing -> []
+    tailSid sid = V.unsafeIndex posTails sid
     seqOf alt = if canonical then decomposeCp alt else [alt]
     startSet :: [ExactConfig]
     startSet =
-      [ normalizeConfig (suffixId positions, Nothing)
-      | positions <- targetLists
+      [ normalizeConfig (sid, Nothing)
+      | sid <- startIds
       ]
     acceptConfig :: ExactConfig -> Bool
     acceptConfig (sid, _) = sid == emptySid
@@ -573,8 +589,7 @@ buildExactAutomaton canonical targetLists =
       | otherwise = case malt of
           Just (alt, off)
             | off >= length (seqOf alt) ->
-                normalizeConfig
-                  (suffixId (drop 1 (positionsOf sid)), Nothing)
+                normalizeConfig (tailSid sid, Nothing)
           _ -> cfg
     stepConfig cfg@(sid, malt) x
       | acceptConfig cfg = []
@@ -583,7 +598,7 @@ buildExactAutomaton canonical targetLists =
             [ ( AOrigBoundary
               , normalizeConfig (sid, Just (alt, 1))
               )
-            | alt <- headOr [] (positionsOf sid)
+            | alt <- headAlts sid
             , case seqOf alt of
                 (h : _) -> h == x
                 [] -> False
@@ -597,14 +612,12 @@ buildExactAutomaton canonical targetLists =
                       )
                     ]
                   else []
-    headOr _ (h : _) = h
-    headOr d [] = d
     nextCps cfg@(sid, malt)
       | acceptConfig cfg = []
       | otherwise = case malt of
           Nothing ->
             [ h
-            | alt <- headOr [] (positionsOf sid)
+            | alt <- headAlts sid
             , (h : _) <- [seqOf alt]
             ]
           Just (alt, off) ->
