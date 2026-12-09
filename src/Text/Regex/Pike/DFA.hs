@@ -76,6 +76,9 @@ data DFAEnv = DFAEnv
   { envProg :: !Program
   , envPoints :: !(VU.Vector Int)
   , envReps :: !(VU.Vector Word32)
+  , -- | Alphabet class of each ASCII code point: the hot
+    -- path of 'classOf' is one unboxed lookup.
+    envAsciiClass :: !(VU.Vector Int)
   , envPreds :: !(V.Vector [(Int, Maybe AssertKind)])
   , envConsumingByTarget :: !(Map.Map Int [Int])
   , envLive :: !IntSet.IntSet
@@ -112,6 +115,8 @@ mkDFAEnv prog =
     { envProg = prog
     , envPoints = points
     , envReps = reps
+    , envAsciiClass =
+        VU.generate 128 (classIndexOf points . fromIntegral)
     , envPreds = preds
     , envConsumingByTarget = consumingByTarget prog
     , envLive = livePcs prog preds (consumingByTarget prog)
@@ -202,14 +207,19 @@ epsilonPreds prog =
         )
 
 classOf :: DFAEnv -> Word32 -> Int
-classOf env cp = search 0 (VU.length (envPoints env) - 1)
+classOf env cp
+  | cp < 128 = VU.unsafeIndex (envAsciiClass env) (fromIntegral cp)
+  | otherwise = classIndexOf (envPoints env) cp
+
+classIndexOf :: VU.Vector Int -> Word32 -> Int
+classIndexOf points cp = search 0 (VU.length points - 1)
   where
     target = fromIntegral cp :: Int
     search lo hi
       | lo >= hi = max 0 (lo - 1)
       | otherwise =
           let mid = (lo + hi) `div` 2
-           in if VU.unsafeIndex (envPoints env) mid <= target
+           in if VU.unsafeIndex points mid <= target
                 then search (mid + 1) hi
                 else search lo mid
 
@@ -313,8 +323,14 @@ observableBits prog =
     bits = foldl' (.|.) 0 . map bit
 
 ctxBitsAt :: Int -> Stream -> (Int -> Bool) -> Int -> Int
-ctxBitsAt mask st candidate pos =
-  bitIf 0 (wordU prevCp)
+ctxBitsAt mask st candidate pos
+  | mask == 1 `shiftL` 14 =
+      -- Only the candidate bit is observable (the common
+      -- case: no assertion in the program observes the
+      -- neighbours or boundaries).
+      if candidate pos then 1 `shiftL` 14 else 0
+  | otherwise =
+      bitIf 0 (wordU prevCp)
     .|. bitIf 1 (wordA prevCp)
     .|. bitIf 2 (wordU nextCp)
     .|. bitIf 3 (wordA nextCp)
