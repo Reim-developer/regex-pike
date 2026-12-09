@@ -20,6 +20,7 @@ module Text.Regex.Pike.Prefilter
   , LiteralInfo (..)
   , isCandidateAt
   , findCandidate
+  , findCandidateCounted
   ) where
 
 import Data.Bits ((.&.), (.|.), shiftL, shiftR)
@@ -141,41 +142,63 @@ findCandidate ::
   Int ->
   Maybe Int
 findCandidate st firstSet prefixes mLit extraOk start limit =
+  fst (findCandidateCounted st firstSet prefixes mLit extraOk start limit)
+
+-- | 'findCandidate' with the number of stream code
+-- points examined: positions inspected by the set scans,
+-- code points compared while verifying literals and
+-- prefixes, and candidate positions checked in occurrence
+-- windows.
+findCandidateCounted ::
+  Stream ->
+  FirstSet ->
+  [[Word32]] ->
+  Maybe LiteralInfo ->
+  (Int -> Bool) ->
+  Int ->
+  Int ->
+  (Maybe Int, Int)
+findCandidateCounted st firstSet prefixes mLit extraOk start limit =
   case mLit of
-    Just lit -> goLit lit (start + liMinDist lit)
-    Nothing -> goPlain start
+    Just lit -> goLit lit (start + liMinDist lit) 0
+    Nothing -> goPlain start 0
   where
     cps = stCps st
     candidate pos =
       isCandidateAt st firstSet prefixes pos && extraOk pos
-    goPlain pos
-      | pos >= limit = Nothing
+    goPlain pos examined
+      | pos >= limit = (Nothing, examined)
       | otherwise =
           case VU.findIndex
             (firstSetMember firstSet)
             (VU.slice pos (limit - pos) cps) of
-            Nothing -> Nothing
+            Nothing -> (Nothing, examined + (limit - pos))
             Just off ->
               let pos' = pos + off
+                  examined' = examined + off + 1
                in if candidate pos'
-                    then Just pos'
-                    else goPlain (pos' + 1)
+                    then (Just pos', examined')
+                    else goPlain (pos' + 1) examined'
     -- Occurrence scan: literal occurrences at or after
     -- @occFrom@ imply candidate starts in
     -- @[occ - liMaxDist, occ - liMinDist]@.
-    goLit lit occFrom =
+    goLit lit occFrom examined =
       case nextOccurrence lit occFrom of
-        Nothing -> Nothing
-        Just occ ->
+        (Nothing, occExamined) -> (Nothing, examined + occExamined)
+        (Just occ, occExamined) ->
           let lo = max start (occ - liMaxDist lit)
               hi = min (limit - 1) (occ - liMinDist lit)
            in case scanWindow lo hi of
-                Just c -> Just c
-                Nothing -> goLit lit (occ + 1)
+                (Just c, winExamined) ->
+                  (Just c, examined + occExamined + winExamined)
+                (Nothing, winExamined) ->
+                  goLit lit (occ + 1) (examined + occExamined + winExamined)
     scanWindow lo hi
-      | lo > hi = Nothing
-      | candidate lo = Just lo
-      | otherwise = scanWindow (lo + 1) hi
+      | lo > hi = (Nothing, 0)
+      | candidate lo = (Just lo, 1)
+      | otherwise =
+          let (res, rest) = scanWindow (lo + 1) hi
+           in (res, rest + 1)
     -- One scan for the next position whose code point
     -- starts any required literal, then verify the
     -- literals there. Searching each literal separately
@@ -183,22 +206,36 @@ findCandidate st firstSet prefixes mLit extraOk start limit =
     -- literal on every search, which is quadratic on
     -- corpora containing only some of the literals.
     nextOccurrence lit from
-      | any null (liLiterals lit) = Just from
-      | otherwise = go from
+      | any null (liLiterals lit) = (Just from, 0)
+      | otherwise = go from 0
       where
         heads = mkFirstSet [h | (h : _) <- liLiterals lit]
-        go p
-          | p >= limit = Nothing
+        go p examined
+          | p >= limit = (Nothing, examined)
           | otherwise =
               case VU.findIndex
                 (firstSetMember heads)
                 (VU.slice p (limit - p) cps) of
-                Nothing -> Nothing
+                Nothing -> (Nothing, examined + (limit - p))
                 Just off ->
                   let occ = p + off
-                   in if any (\l -> literalAt l occ) (liLiterals lit)
-                        then Just occ
-                        else go (occ + 1)
-    literalAt [] _ = True
-    literalAt (c : cs) p =
-      p < stLen st && VU.unsafeIndex cps p == c && literalAt cs (p + 1)
+                      (matched, litExamined) = anyLiteralAt (liLiterals lit) occ
+                      examined' = examined + off + 1 + litExamined
+                   in if matched
+                        then (Just occ, examined')
+                        else go (occ + 1) examined'
+    anyLiteralAt [] _ = (False, 0)
+    anyLiteralAt (l : ls) p =
+      let (matched, examined) = literalAt l p
+       in if matched
+            then (True, examined)
+            else
+              let (matched', examined') = anyLiteralAt ls p
+               in (matched', examined + examined')
+    literalAt [] _ = (True, 0)
+    literalAt (c : cs) p
+      | p >= stLen st = (False, 0)
+      | VU.unsafeIndex cps p == c =
+          let (matched, examined) = literalAt cs (p + 1)
+           in (matched, examined + 1)
+      | otherwise = (False, 1)

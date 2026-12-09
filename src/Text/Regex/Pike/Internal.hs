@@ -19,6 +19,7 @@ module Text.Regex.Pike.Internal
   , firstSetMember
   , isCandidateAt
   , findCandidate
+  , findCandidateCounted
   , LiteralInfo (..)
   , Needs (..)
   , Stream (..)
@@ -166,7 +167,7 @@ import Text.Regex.Pike.DFA
   )
 import Text.Regex.Pike.Error (Error)
 import Text.Regex.Pike.Parser (parsePattern)
-import Text.Regex.Pike.Prefilter (FirstSet, LiteralInfo (..), findCandidate, firstSetMember, isCandidateAt, mkFirstSet)
+import Text.Regex.Pike.Prefilter (FirstSet, LiteralInfo (..), findCandidate, findCandidateCounted, firstSetMember, isCandidateAt, mkFirstSet)
 import Text.Regex.Pike.Program
   ( Class
   , CounterInfo (..)
