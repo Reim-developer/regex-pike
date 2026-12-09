@@ -15,8 +15,12 @@ module Text.Regex.Pike.Program
   , classMember
   , Dispatch (..)
   , dispatchTarget
+  , CounterKind (..)
+  , CounterInfo (..)
+  , counterSlots
   , Program (..)
   , programSize
+  , programConfigCount
   ) where
 
 import Data.Bits ((.&.), (.|.), shiftL, shiftR)
@@ -46,9 +50,15 @@ data Inst
   | ISave !Int
   | IAssert !AssertKind
   | IMatch
+  | -- | Counted repetition of a single-atom body: index
+    -- into 'progCounters'. Consumes one code point per
+    -- iteration while the count is below the maximum;
+    -- exits to the next instruction once the minimum is
+    -- met, in greed order.
+    ICount !Int
   deriving (Eq, Show)
 
-opChar, opAny, opClass, opSplit, opJmp, opSave, opAssert, opMatch, opDispatch :: Word64
+opChar, opAny, opClass, opSplit, opJmp, opSave, opAssert, opMatch, opDispatch, opCount :: Word64
 opChar = 0
 opAny = 1
 opClass = 2
@@ -58,6 +68,7 @@ opSave = 5
 opAssert = 6
 opMatch = 7
 opDispatch = 8
+opCount = 9
 
 encodeInst :: Inst -> Word64
 encodeInst inst = case inst of
@@ -70,6 +81,7 @@ encodeInst inst = case inst of
   ISave s -> pack opSave (fromIntegral s) 0
   IAssert k -> pack opAssert (fromIntegral (assertKindCode k)) 0
   IMatch -> pack opMatch 0 0
+  ICount i -> pack opCount (fromIntegral i) 0
   where
     pack op a b = (op `shiftL` 56) .|. (b `shiftL` 28) .|. a
     boolBit True = 1
@@ -90,6 +102,7 @@ decodeInst w =
         4 -> IJmp a
         5 -> ISave a
         6 -> IAssert (assertKindFromCode a)
+        9 -> ICount a
         _ -> IMatch
 {-# INLINE decodeInst #-}
 
@@ -234,6 +247,35 @@ dispatchTarget d guardOk cp = go 0
                 else go (i + 1)
 {-# INLINE dispatchTarget #-}
 
+-- | The atom a counter instruction repeats: one stream
+-- code point per iteration.
+data CounterKind
+  = CounterChar !Word32
+  | CounterClass !Int
+  deriving (Eq, Show)
+
+-- | A counted repetition: atom, minimum and maximum
+-- counts ('maxBound' is unbounded), and greed.
+data CounterInfo = CounterInfo
+  { cntKind :: !CounterKind
+  , cntMin :: !Int
+  , cntMax :: !Int
+  , cntGreedy :: !Bool
+  }
+  deriving (Eq, Show)
+
+-- | Distinct thread configurations a counter contributes.
+-- A bounded counter distinguishes every count. An
+-- unbounded counter distinguishes counts only up to its
+-- minimum: configurations at or above the minimum have
+-- identical futures, and the highest-priority one (the
+-- earliest start, as in the expanded star loop) dominates
+-- the rest, so they share one configuration.
+counterSlots :: CounterInfo -> Int
+counterSlots info
+  | cntMax info == maxBound = cntMin info + 1
+  | otherwise = cntMax info + 1
+
 -- | A compiled pattern.
 data Program = Program
   { progInsts :: !(VU.Vector Word64)
@@ -269,9 +311,42 @@ data Program = Program
     progDFA :: !Bool
   , -- | Program counter of the 'IMatch' instruction.
     progMatchPc :: !Int
+  , -- | Counter instructions' repetition data, indexed by
+    -- the operand of 'ICount'.
+    progCounters :: !(V.Vector CounterInfo)
+  , -- | First configuration id of each counter's
+    -- configurations, offset from 'programSize'.
+    progCounterOffsets :: !(VU.Vector Int)
+  , -- | Program counter of every thread configuration:
+    -- configuration @c < programSize@ is instruction @c@;
+    -- higher configurations are counter counts.
+    progConfigPc :: !(VU.Vector Int)
+  , -- | Counter count of every configuration (@-1@ for
+    -- plain instructions; for unbounded counters the count
+    -- is clamped at the minimum, per 'counterSlots').
+    progConfigCount :: !(VU.Vector Int)
+  , -- | Packed per-program-counter counter data for the
+    -- VM hot path (indexed by program counter; meaningful
+    -- only at 'ICount' instructions): first configuration
+    -- id, minimum, maximum, greed flag (0/1), atom kind
+    -- (0 = character, 1 = class), and atom value (code
+    -- point or class index).
+    progCounterBaseByPc :: !(VU.Vector Int)
+  , progCounterMinByPc :: !(VU.Vector Int)
+  , progCounterMaxByPc :: !(VU.Vector Int)
+  , progCounterGreedyByPc :: !(VU.Vector Int)
+  , progCounterKindByPc :: !(VU.Vector Int)
+  , progCounterValByPc :: !(VU.Vector Int)
   }
   deriving (Show)
 
 -- | Number of instructions in the program.
 programSize :: Program -> Int
 programSize = VU.length . progInsts
+
+-- | Number of thread configurations: instructions plus
+-- counter configurations. Work per stream code point is
+-- bounded by this count, and auxiliary space by a
+-- constant multiple of it.
+programConfigCount :: Program -> Int
+programConfigCount = VU.length . progConfigPc

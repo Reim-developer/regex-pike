@@ -35,6 +35,10 @@ module Text.Regex.Pike.Internal
   , compileProgramWithDFA
   , streamFor
   , programSize
+  , programConfigCount
+  , CounterInfo (..)
+  , CounterKind (..)
+  , Dispatch (..)
   , nextOrigBoundary
   , streamPosOfChar
   , isCanonicalBoundary
@@ -145,9 +149,13 @@ import Text.Regex.Pike.Parser (parsePattern)
 import Text.Regex.Pike.Prefilter (FirstSet, LiteralInfo (..), findCandidate, firstSetMember, isCandidateAt, mkFirstSet)
 import Text.Regex.Pike.Program
   ( Class
+  , CounterInfo (..)
+  , CounterKind (..)
+  , Dispatch (..)
   , Inst (..)
   , Program (..)
   , decodeInst
+  , programConfigCount
   , programSize
   )
 import Text.Regex.Pike.Stream

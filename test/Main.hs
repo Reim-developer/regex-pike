@@ -66,7 +66,7 @@ import Text.Regex.Pike.Internal
   , normalizeNFKC
   , normalizeNFKD
   , pipelineCp
-  , programSize
+  , programConfigCount
   , runVM
   , sentenceBoundaries
   , streamFor
@@ -257,7 +257,7 @@ errorTests =
     , expectError "(" "unclosed group"
     , expectError "a{2,1}" "invalid repetition count range"
     , expectError "a{1000001}" "exceeds the limit of 1000000"
-    , expectError "(a{1000}){1000}" "would exceed the limit"
+    , expectError "(a{100000}){100000}" "would exceed the limit"
     , expectError "\\p{Foo}" "unrecognized Unicode property"
     , expectError "(?<n>a)(?<n>b)" "duplicate capture group name"
     , expectError "[a-\\d]" "invalid range boundary"
@@ -709,7 +709,7 @@ adversarialTests =
             let bytes = TE.encodeUtf8 txt
                 stream = streamFor prog bytes
                 n = BS.length bytes
-                bound = 2 * (n + 1) * programSize prog
+                bound = 2 * (n + 1) * programConfigCount prog
             case runVM prog stream 0 (stLen stream) Unanchored False of
               Just res ->
                 assertBool
@@ -721,7 +721,7 @@ adversarialTests =
     -- Bound in stream positions: the Pike VM visits each
     -- program counter at most once per stream position, so
     -- steps stay within a small constant of
-    -- streamLength * programSize even when folds expand
+    -- streamLength * programConfigCount even when folds expand
     -- the stream.
     stepBoundStream pat txt =
       testCase (T.unpack pat ++ " stream step bound") $ do
@@ -730,7 +730,7 @@ adversarialTests =
           Right prog -> do
             let bytes = TE.encodeUtf8 txt
                 stream = streamFor prog bytes
-                bound = 2 * (stLen stream + 1) * programSize prog
+                bound = 2 * (stLen stream + 1) * programConfigCount prog
             case runVM prog stream 0 (stLen stream) Unanchored False of
               Just res ->
                 assertBool

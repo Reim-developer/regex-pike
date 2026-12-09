@@ -55,6 +55,7 @@ import Text.Regex.Pike.Prefilter (LiteralInfo (..))
 import Text.Regex.Pike.Program
 import Text.Regex.Pike.Stream (buildStream, noNeeds, stLen)
 import Text.Regex.Pike.Transform (runToFragWith, transformPattern)
+import Text.Regex.Pike.Unicode.Folding (foldClose)
 import Text.Regex.Pike.Unicode.Properties (propertyRegexValues)
 import Text.Regex.Pike.Unicode.Ranges
   ( Ranges
@@ -102,6 +103,7 @@ data EInst
   | ESave !Int
   | EAssert !AssertKind
   | EMatch
+  | ECount !Int
 
 data CState = CState
   { cCode :: ![(Maybe Label, EInst)]
@@ -114,6 +116,8 @@ data CState = CState
   , cParams :: !CompileParams
   , cClassInfos :: !(Map.Map (ClassExpr, Bool, Bool) ClassInfo)
   , cFragAutos :: !(Map.Map FragData Automaton)
+  , cCounters :: ![CounterInfo]
+  , cCountersEnabled :: !Bool
   }
 
 type C a = ExceptT Error (State CState) a
@@ -139,7 +143,10 @@ compileAst params ast = do
       classSize expr ci uni =
         maybe 1000000000 ciBound (Map.lookup (expr, ci, uni) classInfos)
       fragB fd = automatonBound (fragAutoOf fd)
-      estimated = astSize classSize fragB (cpCap params) ast
+      counterOk = counterEligible params classInfos
+      countersEnabled = counterSlotTotal counterOk ast <= 2000000
+      sizeOk = if countersEnabled then counterOk else const False
+      estimated = astSize classSize fragB sizeOk (cpCap params) ast
       tooLarge est =
         ProgramTooLarge
           { eCap = cpCap params
@@ -148,7 +155,7 @@ compileAst params ast = do
               maybe
                 (Span 0 (cpPatLen params))
                 id
-                (largestRepeatSpan classSize fragB (cpCap params) ast)
+                (largestRepeatSpan classSize fragB sizeOk (cpCap params) ast)
           }
   if estimated > cpCap params
     then Left (tooLarge estimated)
@@ -165,6 +172,8 @@ compileAst params ast = do
               , cParams = params
               , cClassInfos = classInfos
               , cFragAutos = fragAutos
+              , cCounters = []
+              , cCountersEnabled = countersEnabled
               }
           build = do
             matchLabel <- emitLabeled EMatch
@@ -173,7 +182,7 @@ compileAst params ast = do
             pure (resolve st)
       case runState (runExceptT build) initialState of
         (Left e, _) -> Left e
-        (Right (insts, dispatches), st)
+        (Right (insts, dispatches, counterData), st)
           | VU.length insts > cpCap params ->
               Left (tooLarge (VU.length insts))
           | otherwise ->
@@ -207,6 +216,16 @@ compileAst params ast = do
                   , progGraphemeMode = cpGraphemeMode params
                   , progDFA = cpDFA params
                   , progMatchPc = matchPcOf insts
+                  , progCounters = cdCounters counterData
+                  , progCounterOffsets = cdOffsets counterData
+                  , progConfigPc = cdConfigPc counterData
+                  , progConfigCount = cdConfigCount counterData
+                  , progCounterBaseByPc = cdBaseByPc counterData
+                  , progCounterMinByPc = cdMinByPc counterData
+                  , progCounterMaxByPc = cdMaxByPc counterData
+                  , progCounterGreedyByPc = cdGreedyByPc counterData
+                  , progCounterKindByPc = cdKindByPc counterData
+                  , progCounterValByPc = cdValByPc counterData
                   }
 
 matchPcOf :: VU.Vector Word64 -> Int
@@ -432,7 +451,20 @@ needsKind p = go
 
 -- ---------------------------------------------------------- emission
 
-resolve :: CState -> (VU.Vector Word64, V.Vector Dispatch)
+data CounterData = CounterData
+  { cdCounters :: !(V.Vector CounterInfo)
+  , cdOffsets :: !(VU.Vector Int)
+  , cdConfigPc :: !(VU.Vector Int)
+  , cdConfigCount :: !(VU.Vector Int)
+  , cdBaseByPc :: !(VU.Vector Int)
+  , cdMinByPc :: !(VU.Vector Int)
+  , cdMaxByPc :: !(VU.Vector Int)
+  , cdGreedyByPc :: !(VU.Vector Int)
+  , cdKindByPc :: !(VU.Vector Int)
+  , cdValByPc :: !(VU.Vector Int)
+  }
+
+resolve :: CState -> (VU.Vector Word64, V.Vector Dispatch, CounterData)
 resolve st =
   let -- The code list is built by prepending, continuation first,
       -- so its head is the program entry.
@@ -452,7 +484,63 @@ resolve st =
               )
           | d <- reverse (cDispatches st)
           ]
-   in (insts, dispatches)
+      counters = V.fromList (reverse (cCounters st))
+      offsets =
+        VU.fromList (scanl (+) 0 (map counterSlots (V.toList counters)))
+      counterPcOf idx =
+        maybe
+          0
+          id
+          (VU.findIndex (\w -> decodeInst w == ICount idx) insts)
+      counterPcs = V.generate (V.length counters) counterPcOf
+      configPcs =
+        VU.concat
+          ( VU.enumFromN 0 (VU.length insts)
+              : [ VU.replicate
+                    (counterSlots (V.unsafeIndex counters i))
+                    (V.unsafeIndex counterPcs i)
+                | i <- [0 .. V.length counters - 1]
+                ]
+          )
+      configCounts =
+        VU.concat
+          ( VU.replicate (VU.length insts) (-1)
+              : [ VU.enumFromN 0 (counterSlots (V.unsafeIndex counters i))
+                | i <- [0 .. V.length counters - 1]
+                ]
+          )
+      byPc f =
+        VU.generate
+          (VU.length insts)
+          ( \pc -> case decodeInst (VU.unsafeIndex insts pc) of
+              ICount idx -> f idx (V.unsafeIndex counters idx)
+              _ -> 0
+          )
+      counterData =
+        CounterData
+          { cdCounters = counters
+          , cdOffsets = offsets
+          , cdConfigPc = configPcs
+          , cdConfigCount = configCounts
+          , cdBaseByPc =
+              byPc (\idx _ -> VU.length insts + VU.unsafeIndex offsets idx)
+          , cdMinByPc = byPc (\_ info -> cntMin info)
+          , cdMaxByPc = byPc (\_ info -> cntMax info)
+          , cdGreedyByPc = byPc (\_ info -> if cntGreedy info then 1 else 0)
+          , cdKindByPc =
+              byPc
+                ( \_ info -> case cntKind info of
+                    CounterChar _ -> 0
+                    CounterClass _ -> 1
+                )
+          , cdValByPc =
+              byPc
+                ( \_ info -> case cntKind info of
+                    CounterChar c -> fromIntegral c
+                    CounterClass ci -> ci
+                )
+          }
+   in (insts, dispatches, counterData)
   where
     convert m einst = case einst of
       EChar c -> IChar c
@@ -464,6 +552,7 @@ resolve st =
       ESave s -> ISave s
       EAssert k -> IAssert k
       EMatch -> IMatch
+      ECount i -> ICount i
     pcOf m l = Map.findWithDefault 0 (follow l) m
       where
         follow x = case Map.lookup x (cAliases st) of
@@ -597,7 +686,21 @@ compileNode (AAlt es) next = do
     emitSplits (entry : rest) = do
       restEntry <- emitSplits rest
       emitLabeled (ESplit entry restEntry)
-compileNode (ARepeat e 0 Nothing greed _) next = do
+compileNode (ARepeat e n mx greed sp) next = do
+  st <- get
+  if cCountersEnabled st
+    && counterEligible (cParams st) (cClassInfos st) e
+    then do
+      kind <- counterKindOf e
+      idx <-
+        registerCounter
+          (CounterInfo kind n (maybe maxBound id mx) (greed == Greedy))
+      _ <- emitLabeled (EJmp next)
+      emitLabeled (ECount idx)
+    else compileRepeatExpanded e n mx greed sp next
+
+compileRepeatExpanded :: Ast -> Int -> Maybe Int -> Greed -> Span -> Label -> C Label
+compileRepeatExpanded e 0 Nothing greed _ next = do
   -- A star has two splits: an entry split and a loop split.
   -- The body falls through to the loop split. With a single
   -- split, a body that matches empty would loop back to an
@@ -629,11 +732,11 @@ compileNode (ARepeat e 0 Nothing greed _) next = do
   let entryTarget = if nullable e then bodyLabel else loopLabel
       (ex, ey) = splitOrder greed entryTarget next
   emitLabeled (ESplit ex ey)
-compileNode (ARepeat e 0 (Just 1) greed _) next = do
+compileRepeatExpanded e 0 (Just 1) greed _ next = do
   bodyEntry <- compileNode e next
   let (x, y) = splitOrder greed bodyEntry next
   emitLabeled (ESplit x y)
-compileNode (ARepeat e 1 Nothing greed _) next = do
+compileRepeatExpanded e 1 Nothing greed _ next = do
   -- A plus is a single loop split: the body falls through to
   -- it and it branches back to the body or onward. Compiling
   -- @e{1,}@ as @e@ followed by a star would add an entry
@@ -650,14 +753,14 @@ compileNode (ARepeat e 1 Nothing greed _) next = do
   bodyEntry <- compileNode e loopLabel
   aliasLabel bodyLabel bodyEntry
   pure bodyEntry
-compileNode (ARepeat e n Nothing greed sp) next
+compileRepeatExpanded e n Nothing greed sp next
   | n >= 2 =
       compileNode
         ( AConcat
             (replicate (n - 1) e ++ [ARepeat e 1 Nothing greed sp])
         )
         next
-compileNode (ARepeat e n mx greed _) next =
+compileRepeatExpanded e n mx greed _ next =
   compileNode (desugarRepeat e n mx greed) next
 
 -- | Desugar a counted repetition. @e{n,m}@ becomes @n@ copies of
@@ -676,6 +779,119 @@ desugarRepeat e n mx greed =
     concatAst [] = AEmpty
     concatAst [x] = x
     concatAst xs = AConcat xs
+
+-- ---------------------------------------------------------- counters
+
+-- | Whether a repetition body is a single atom consuming
+-- exactly one stream code point per iteration, with no
+-- captures or assertions: the shape a counter instruction
+-- can replace. Case-insensitive literals and fragment
+-- classes are excluded when their matches may span
+-- several stream code points; dot is eligible only on
+-- the identity stream, where it consumes exactly one
+-- code point.
+counterEligible ::
+  CompileParams -> Map.Map (ClassExpr, Bool, Bool) ClassInfo -> Ast -> Bool
+counterEligible params infos = go
+  where
+    go (AGroup e) = go e
+    go (ALit c ci uni) =
+      fragEligible
+        (runToFragWith (cpFullFold params) (cpCanonical params) [c] ci uni)
+    go (AFrag fd) = fragEligible fd
+    go (AClass expr ci uni) = case Map.lookup (expr, ci, uni) infos of
+      Just info -> ciAutomaton info == Nothing
+      Nothing -> False
+    go (AAny _ _) = not (cpCanonical params)
+    go _ = False
+
+fragEligible :: FragData -> Bool
+fragEligible (FragExact [alts]) = not (null alts)
+fragEligible (FragExact _) = False
+fragEligible (FragSegments [seg] mode _) = case (mode, seg) of
+  (FoldFull, _) -> False
+  (_, FragSegment (Just _) []) -> True
+  (_, FragSegment Nothing [_]) -> True
+  _ -> False
+fragEligible (FragSegments _ _ _) = False
+
+-- | Total counter configurations the pattern needs,
+-- saturated above the enabling cap. Ineligible
+-- repetitions multiply their body's total by the number
+-- of copies expansion emits.
+counterSlotTotal :: (Ast -> Bool) -> Ast -> Int
+counterSlotTotal counterOk = go
+  where
+    cap = 2000001
+    add a b = min cap (a + b)
+    mul a b
+      | a == 0 || b == 0 = 0
+      | a > cap `div` b = cap
+      | otherwise = min cap (a * b)
+    go (ARepeat e n mx greed _)
+      | counterOk e =
+          counterSlots
+            (CounterInfo (CounterChar 0) n (maybe maxBound id mx) (greed == Greedy))
+      | otherwise = mul (go e) (copies n mx)
+    go (AConcat es) = foldl add 0 (map go es)
+    go (AAlt es) = foldl add 0 (map go es)
+    go (ACapture _ _ e) = go e
+    go (AGroup e) = go e
+    go _ = 0
+    copies n mx = case mx of
+      Nothing -> max 1 n
+      Just m -> m
+
+registerCounter :: CounterInfo -> C Int
+registerCounter info = do
+  st <- get
+  let idx = length (cCounters st)
+  modify' (\s -> s {cCounters = info : cCounters s})
+  pure idx
+
+counterKindOf :: Ast -> C CounterKind
+counterKindOf (AGroup e) = counterKindOf e
+counterKindOf (ALit c ci uni) = do
+  st <- get
+  kindOfFrag
+    ( runToFragWith
+        (cpFullFold (cParams st))
+        (cpCanonical (cParams st))
+        [c]
+        ci
+        uni
+    )
+counterKindOf (AFrag fd) = kindOfFrag fd
+counterKindOf (AClass expr ci uni) = do
+  st <- get
+  case Map.lookup (expr, ci, uni) (cClassInfos st) of
+    Just info -> CounterClass <$> classIndex (ciSingles info)
+    Nothing -> CounterClass <$> classIndex (mkRanges [])
+counterKindOf (AAny dotAll crlf) =
+  CounterClass <$> classIndex firstRanges
+  where
+    firstRanges
+      | dotAll = allScalars
+      | otherwise =
+          complementRanges (mkRanges ([(10, 10)] ++ [(13, 13) | crlf]))
+counterKindOf _ = pure (CounterChar 0)
+
+kindOfFrag :: FragData -> C CounterKind
+kindOfFrag (FragExact [alts]) = charsKind alts
+kindOfFrag (FragSegments [FragSegment (Just c) []] FoldNone _) =
+  pure (CounterChar c)
+kindOfFrag (FragSegments [FragSegment Nothing [m]] FoldNone _) =
+  pure (CounterChar m)
+kindOfFrag (FragSegments [FragSegment (Just c) []] FoldSimple _) =
+  CounterClass <$> classIndex (foldClose (mkRanges [(c, c)]))
+kindOfFrag (FragSegments [FragSegment Nothing [m]] FoldSimple _) =
+  CounterClass <$> classIndex (foldClose (mkRanges [(m, m)]))
+kindOfFrag _ = pure (CounterChar 0)
+
+charsKind :: [Word32] -> C CounterKind
+charsKind [c] = pure (CounterChar c)
+charsKind cs =
+  CounterClass <$> classIndex (mkRanges [(c, c) | c <- cs])
 
 -- ---------------------------------------------------------- automata and atoms
 

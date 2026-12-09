@@ -265,13 +265,16 @@ maximumLen (ARepeat e _ mx _ _) =
 -- from its resolved ranges, and the second bounds a fragment
 -- automaton; both are computed by the compiler, which
 -- resolves classes and builds automata before estimating.
+-- The third argument decides whether a repetition body
+-- compiles to a single counter instruction.
 astSize ::
   (ClassExpr -> Bool -> Bool -> Int) ->
   (FragData -> Int) ->
+  (Ast -> Bool) ->
   Int ->
   Ast ->
   Int
-astSize classSize fragBound cap = go
+astSize classSize fragBound counterOk cap = go
   where
     sat = cap + 1
     add a b = min sat (a + b)
@@ -291,9 +294,11 @@ astSize classSize fragBound cap = go
     go (AConcat es) = foldl add 0 (map go es)
     go (AAlt es) =
       add (foldl add 0 (map go es)) (2 * max 0 (length es - 1))
-    go (ARepeat e n mx _ _) =
-      let s = go e
-       in case mx of
+    go (ARepeat e n mx _ _)
+      | counterOk e = 1
+      | otherwise =
+          let s = go e
+           in case mx of
             -- {n,} emits n copies whose last copy loops
             -- (one loop split); {0,} is a star (entry and
             -- loop splits around one copy).
@@ -306,17 +311,18 @@ astSize classSize fragBound cap = go
 largestRepeatSpan ::
   (ClassExpr -> Bool -> Bool -> Int) ->
   (FragData -> Int) ->
+  (Ast -> Bool) ->
   Int ->
   Ast ->
   Maybe Span
-largestRepeatSpan classSize fragBound cap ast =
+largestRepeatSpan classSize fragBound counterOk cap ast =
   case candidates of
     [] -> Nothing
     _ -> Just (snd (maximum candidates))
   where
     candidates = collect ast
     collect (ARepeat e _ _ _ sp) =
-      (astSize classSize fragBound cap (ARepeat e 0 Nothing Greedy sp), sp)
+      (astSize classSize fragBound counterOk cap (ARepeat e 0 Nothing Greedy sp), sp)
         : collect e
     collect (AConcat es) = concatMap collect es
     collect (AAlt es) = concatMap collect es

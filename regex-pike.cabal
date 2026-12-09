@@ -139,8 +139,11 @@ test-suite regex-pike-test
     Regressions.R037_FoldedComplementCompileTime
     Regressions.R038_EmptyLiteralAlternation
     Regressions.R039_SegmentSuffixMarks
+    Regressions.R041_CounterSemantics
+    Regressions.R043_LazyCounterMaxLoop
     Regressions.R044_LiteralScanQuadratic
     Regressions.R045_FirstSetDuplicates
+    Regressions.R046_CounterIntervalStates
   hs-source-dirs:  test
   build-depends:
     base,

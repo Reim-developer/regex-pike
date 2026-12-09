@@ -28,7 +28,7 @@ import Text.Regex.Pike.Internal
   , Stream (..)
   , VMResult (..)
   , compileProgram
-  , programSize
+  , programConfigCount
   , runVM
   , streamFor
   )
@@ -44,7 +44,7 @@ tests =
             let txt = T.replicate 10000 "a" <> "b"
                 bytes = TE.encodeUtf8 txt
                 stream = streamFor prog bytes
-                bound = 2 * (BS.length bytes + 1) * programSize prog
+                bound = 2 * (BS.length bytes + 1) * programConfigCount prog
                 mode = Prefiltered (mkFirstSet [97]) [[97]] Nothing
             case runVM prog stream 0 (stLen stream) mode False of
               Just res ->

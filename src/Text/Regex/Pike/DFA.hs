@@ -22,7 +22,12 @@
 --
 -- The DFA gives up (and the caller falls back to the Pike
 -- VM) when the state or transition budget is exceeded, so
--- worst-case behaviour stays $O(mn')$.
+-- worst-case behaviour stays $O((m+C)n')$. Counter
+-- instructions appear in forward states as count
+-- intervals merged by hull: match ends and extendability
+-- depend only on the interval endpoints, so the hull is
+-- exact for end-finding; the anchored Pike run remains
+-- the authority on captures and on the exact end.
 {-# LANGUAGE CPP #-}
 module Text.Regex.Pike.DFA
   ( DFAEnv
@@ -83,22 +88,22 @@ data DFAEnv = DFAEnv
   , envConsumingByTarget :: !(Map.Map Int [Int])
   , envLive :: !IntSet.IntSet
   , envBitMask :: !Int
-  , envFwdStates :: !(Map.Map (Int, Int) [(([Int], Bool), StateId)])
+  , envFwdStates :: !(Map.Map (Int, Int) [((FwdState), StateId)])
   , envFwdCount :: !Int
-  , envFwdById :: !(IntMap.IntMap ([Int], Bool, Bool))
+  , envFwdById :: !(IntMap.IntMap ([FwdConfig], Bool, Bool))
   , envFwdCache :: !(IntMap.IntMap (StateId, Bool, Bool, Bool))
   , envFwdStart :: !(IntMap.IntMap StateId)
-  , envRevStates :: !(Map.Map (Int, Int) [(IntSet.IntSet, StateId)])
+  , envRevStates :: !(Map.Map (Int, Int) [(RevState, StateId)])
   , envRevCount :: !Int
-  , envRevById :: !(IntMap.IntMap IntSet.IntSet)
+  , envRevById :: !(IntMap.IntMap RevState)
   , envRevCache :: !(IntMap.IntMap (StateId, Bool))
   , envRevStart :: !(IntMap.IntMap StateId)
   , envWork :: !Int
   }
 
 maxStates, maxTransitions, maxWork :: Int
-maxStates = 20000
-maxTransitions = 200000
+maxStates = 250000
+maxTransitions = 800000
 
 -- Total epsilon-closure work (pc visits) the DFA layer
 -- will spend before falling back to the Pike VM. State and
@@ -168,6 +173,15 @@ partitionPoints prog =
                 )
           )
           (V.toList (dspEntries (V.unsafeIndex (progDispatches prog) idx)))
+      ICount idx ->
+        case cntKind (V.unsafeIndex (progCounters prog) idx) of
+          CounterChar c -> [fromIntegral c, fromIntegral c + 1]
+          CounterClass ci ->
+            rangePoints
+              ( zip
+                  (VU.toList (clStarts (V.unsafeIndex (progClasses prog) ci)))
+                  (VU.toList (clEnds (V.unsafeIndex (progClasses prog) ci)))
+              )
       _ -> []
     rangePoints rs =
       concatMap
@@ -236,7 +250,31 @@ consumingMatches prog pc rep = case decodeInst (VU.unsafeIndex (progInsts prog) 
     any
       (\(cl, _, _) -> classMember cl rep)
       (V.toList (dspEntries (V.unsafeIndex (progDispatches prog) idx)))
+  ICount _ -> counterMatchesRep prog pc rep
   _ -> False
+
+-- | The counter at a program counter, when it is one.
+counterInfoAt :: Program -> Int -> Maybe (Int, CounterInfo)
+counterInfoAt prog pc =
+  case decodeInst (VU.unsafeIndex (progInsts prog) pc) of
+    ICount idx -> Just (idx, V.unsafeIndex (progCounters prog) idx)
+    _ -> Nothing
+
+counterMatchesRep :: Program -> Int -> Word32 -> Bool
+counterMatchesRep prog pc rep = case counterInfoAt prog pc of
+  Just (_, info) -> case cntKind info of
+    CounterChar c -> rep == c
+    CounterClass ci -> classMember (V.unsafeIndex (progClasses prog) ci) rep
+  Nothing -> False
+
+-- | Clamp a count interval for an unbounded counter at
+-- its minimum: counts at or above the minimum have
+-- identical futures.
+clampCountInterval :: CounterInfo -> (Int, Int) -> (Int, Int)
+clampCountInterval info (lo, hi)
+  | cntMax info == maxBound =
+      (min lo (cntMin info), min hi (cntMin info))
+  | otherwise = (lo, hi)
 
 -- | The pc a consuming instruction advances to on a code
 -- point, when it consumes it. A dispatch advances to the
@@ -262,6 +300,7 @@ isConsuming prog pc = case decodeInst (VU.unsafeIndex (progInsts prog) pc) of
   IAny _ _ -> True
   IClass _ -> True
   IDispatch _ -> True
+  ICount _ -> True
   _ -> False
 
 -- ---------------------------------------------------------- assertion contexts
@@ -395,34 +434,128 @@ candidateOf prog mode st pos =
 
 -- ---------------------------------------------------------- forward DFA
 
-type FwdState = ([Int], Bool)
+-- | A forward thread configuration: program counter and,
+-- for counter instructions, the interval of counts live
+-- at that counter (plain instructions carry @-1, -1@).
+-- Counter configurations merge by interval hull: match
+-- ends and extendability depend only on the interval
+-- endpoints, so the hull is exact for end-finding.
+type FwdConfig = (Int, Int, Int)
+
+type FwdState = ([FwdConfig], Bool)
+
+data FwdFrame = FwdVisit !FwdConfig | FwdCommit !FwdConfig
+
+-- | Closure bookkeeping: plain program counters visited,
+-- the hull of counts expanded at each counter, and the
+-- counters with a committed configuration.
+type FwdSeen =
+  (IntSet.IntSet, Map.Map Int (Int, Int), IntSet.IntSet)
+
+emptyFwdSeen :: FwdSeen
+emptyFwdSeen = (IntSet.empty, Map.empty, IntSet.empty)
 
 -- Epsilon closure in priority order, mirroring the Pike
--- VM's closure. Returns the committed pcs and the seen set.
+-- VM's closure. Returns the committed configurations and
+-- the seen state.
 closureFwd ::
-  Program -> AssertCtx -> IntSet.IntSet -> [Int] -> ([Int], IntSet.IntSet)
-closureFwd prog ctx seen0 raw = go raw seen0 []
+  Program -> AssertCtx -> FwdSeen -> [FwdFrame] -> ([FwdConfig], FwdSeen)
+closureFwd prog ctx seen0 frames0 = go frames0 seen0 []
   where
     longest = progLongest prog
-    go [] seen acc = (reverse acc, seen)
-    go (pc : stack) seen acc
-      | IntSet.member pc seen = go stack seen acc
+    go [] seen acc = (finalize seen (reverse acc), seen)
+    go (FwdCommit cfg@(pc, _, _) : stack) seen@(plain, hulls, committed) acc
+      | IntSet.member pc committed = go stack seen acc
       | otherwise =
-          let seen' = IntSet.insert pc seen
+          go stack (plain, hulls, IntSet.insert pc committed) (cfg : acc)
+    go (FwdVisit (pc, lo, hi) : stack) seen acc
+      | lo >= 0 = arrive pc lo hi stack seen acc
+      | otherwise = visit pc stack seen acc
+    visit pc stack seen@(plain, hulls, committed) acc
+      | IntSet.member pc plain = go stack seen acc
+      | otherwise =
+          let seen' = (IntSet.insert pc plain, hulls, committed)
            in case decodeInst (VU.unsafeIndex (progInsts prog) pc) of
-                IChar _ -> go stack seen' (pc : acc)
-                IAny _ _ -> go stack seen' (pc : acc)
-                IClass _ -> go stack seen' (pc : acc)
-                IDispatch _ -> go stack seen' (pc : acc)
+                IChar _ -> go stack seen' ((pc, -1, -1) : acc)
+                IAny _ _ -> go stack seen' ((pc, -1, -1) : acc)
+                IClass _ -> go stack seen' ((pc, -1, -1) : acc)
+                IDispatch _ -> go stack seen' ((pc, -1, -1) : acc)
                 IMatch
-                  | longest -> go stack seen' (pc : acc)
-                  | otherwise -> (reverse (pc : acc), seen')
-                IJmp x -> go (x : stack) seen' acc
-                ISplit x y -> go (x : y : stack) seen' acc
-                ISave _ -> go (pc + 1 : stack) seen' acc
+                  | longest -> go stack seen' ((pc, -1, -1) : acc)
+                  | otherwise ->
+                      (finalize seen' (reverse ((pc, -1, -1) : acc)), seen')
+                ICount _ -> expand pc 0 0 stack seen' acc
+                IJmp x -> go (FwdVisit (x, -1, -1) : stack) seen' acc
+                ISplit x y ->
+                  go
+                    (FwdVisit (x, -1, -1) : FwdVisit (y, -1, -1) : stack)
+                    seen'
+                    acc
+                ISave _ -> go (FwdVisit (pc + 1, -1, -1) : stack) seen' acc
                 IAssert k
-                  | evalAssert k ctx -> go (pc + 1 : stack) seen' acc
+                  | evalAssert k ctx ->
+                      go (FwdVisit (pc + 1, -1, -1) : stack) seen' acc
                   | otherwise -> go stack seen' acc
+    arrive pc lo hi stack seen@(plain, hulls, committed) acc =
+      case counterInfoAt prog pc of
+        Nothing -> go stack seen acc
+        Just (_, info) ->
+          let plain' =
+                if cntMin info == 0 && cntMax info == maxBound
+                  then IntSet.insert pc plain
+                  else plain
+           in expand pc lo hi stack (plain', hulls, committed) acc
+    expand pc lo hi stack seen@(plain, hulls, committed) acc =
+      case counterInfoAt prog pc of
+        Nothing -> go stack seen acc
+        Just (_, info) ->
+          let prev = Map.lookup pc hulls
+              fresh = subtractInterval (lo, hi) prev
+           in if null fresh
+                then go stack seen acc
+                else
+                  let hull' = case prev of
+                        Nothing -> (lo, hi)
+                        Just (plo, phi) -> (min plo lo, max phi hi)
+                      prevHi = maybe (-1) snd prev
+                      frames =
+                        concatMap (expandFrames pc info prevHi) fresh
+                   in go
+                        (frames ++ stack)
+                        (plain, Map.insert pc hull' hulls, committed)
+                        acc
+    expandFrames pc info prevHi (a, b) =
+      let consumeHi =
+            if cntMax info == maxBound
+              then b
+              else min b (cntMax info - 1)
+          commitFrame =
+            [FwdCommit (pc, a, consumeHi) | a <= consumeHi]
+          exitFrame =
+            [ FwdVisit (pc + 1, -1, -1)
+            | b >= cntMin info && prevHi < cntMin info
+            ]
+       in if cntGreedy info
+            then commitFrame ++ exitFrame
+            else exitFrame ++ commitFrame
+    subtractInterval (lo, hi) Nothing = [(lo, hi)]
+    subtractInterval (lo, hi) (Just (plo, phi)) =
+      [(lo, min hi (plo - 1)) | lo < plo]
+        ++ [(max lo (phi + 1), hi) | hi > phi]
+    finalize (_, hulls, _) cfgs =
+      [ case cfg of
+          (_, -1, -1) -> cfg
+          (pc, _, _) -> case (counterInfoAt prog pc, Map.lookup pc hulls) of
+            (Just (_, info), Just (elo, ehi)) ->
+              ( pc
+              , elo
+              , if cntMax info == maxBound
+                  then ehi
+                  else min ehi (cntMax info - 1)
+              )
+            _ -> cfg
+      | cfg <- cfgs
+      ]
 
 -- Transition cache key: state, alphabet class, and context
 -- bits packed into one Int for IntMap lookup. Context bits
@@ -445,21 +578,26 @@ fwdTransition sid classIdx bits = do
       | IntMap.size (envFwdCache env) >= maxTransitions -> pure Nothing
       | envWork env >= maxWork -> pure Nothing
       | otherwise -> do
-          (pcs, matched, _) <- fwdStateById sid
+          (configs, matched, _) <- fwdStateById sid
           let targetState =
-                computeFwd (envProg env) env (pcs, matched) classIdx bits
+                computeFwd (envProg env) env (configs, matched) classIdx bits
           modify'
             ( \e ->
-                e {envWork = envWork e + length pcs + length (fst targetState)}
+                e
+                  { envWork =
+                      envWork e + length configs + length (fst targetState)
+                  }
             )
           targetId <- fwdStateId targetState
           case targetId of
             Nothing -> pure Nothing
             Just tid -> do
-              (tpcs, tmatched, tcanExtend) <- fwdStateById tid
+              (tconfigs, tmatched, tcanExtend) <- fwdStateById tid
               let entry =
                     ( tid
-                    , progMatchPc (envProg env) `elem` tpcs
+                    , any
+                        (\(pc, _, _) -> pc == progMatchPc (envProg env))
+                        tconfigs
                     , tmatched
                     , tcanExtend
                     )
@@ -476,21 +614,20 @@ fwdTransition sid classIdx bits = do
 -- pc lists or sets lexicographically on every lookup
 -- dominates search time for programs whose DFA states
 -- hold thousands of pcs.
-hashPcs :: [Int] -> Int
-hashPcs = foldl' (\h pc -> (h * 1099511628211) `xor` pc) 1469598103934665603
+hashConfigs :: [FwdConfig] -> Int
+hashConfigs =
+  foldl'
+    ( \h (pc, lo, hi) ->
+        ((h * 1099511628211) `xor` pc) * 31 `xor` (lo * 131 + hi)
+    )
+    1469598103934665603
 
 fwdKey :: FwdState -> (Int, Int)
-fwdKey (pcs, matched) =
-  (length pcs, hashPcs pcs `xor` if matched then 1 else 0)
-
-revKey :: IntSet.IntSet -> (Int, Int)
-revKey set =
-  ( IntSet.size set
-  , IntSet.foldl' (\h pc -> (h * 1099511628211) `xor` pc) 1469598103934665603 set
-  )
+fwdKey (configs, matched) =
+  (length configs, hashConfigs configs `xor` if matched then 1 else 0)
 
 fwdStateId :: FwdState -> State DFAEnv (Maybe StateId)
-fwdStateId state@(pcs, matched) = do
+fwdStateId state@(configs, matched) = do
   env <- get
   case Map.lookup (fwdKey state) (envFwdStates env) >>= lookup state of
     Just i -> pure (Just i)
@@ -498,16 +635,16 @@ fwdStateId state@(pcs, matched) = do
       | envFwdCount env >= maxStates -> pure Nothing
       | otherwise -> do
           let i = StateId (envFwdCount env)
-              -- Whether a live consuming pc remains that
-              -- could extend a match; computed once per
-              -- state, not once per step.
+              -- Whether a live consuming configuration
+              -- remains that could extend a match; computed
+              -- once per state, not once per step.
               canExtend =
                 any
-                  ( \pc ->
+                  ( \(pc, lo, _) ->
                       IntSet.member pc (envLive env)
-                        && isConsuming (envProg env) pc
+                        && (isConsuming (envProg env) pc || lo >= 0)
                   )
-                  pcs
+                  configs
           modify'
             ( \e ->
                 e
@@ -517,35 +654,46 @@ fwdStateId state@(pcs, matched) = do
                   , envFwdById =
                       IntMap.insert
                         (envFwdCount env)
-                        (pcs, matched, canExtend)
+                        (configs, matched, canExtend)
                         (envFwdById e)
                   }
             )
           pure (Just i)
 
-fwdStateById :: StateId -> State DFAEnv ([Int], Bool, Bool)
+fwdStateById :: StateId -> State DFAEnv ([FwdConfig], Bool, Bool)
 fwdStateById (StateId i) = do
   env <- get
   pure (IntMap.findWithDefault ([], False, False) i (envFwdById env))
 
 computeFwd :: Program -> DFAEnv -> FwdState -> Int -> Int -> FwdState
-computeFwd prog env (pcs, matchedEver) classIdx bits =
+computeFwd prog env (configs, matchedEver) classIdx bits =
   let rep = classRep env classIdx
       ctx = ctxFromBits bits
       raw =
-        [ target
-        | pc <- pcs
-        , Just target <- [consumingTarget prog ctx pc rep]
+        [ frame
+        | cfg <- configs
+        , Just frame <- [advanceConfig cfg]
         ]
-      (closed, seen) = closureFwd prog ctx IntSet.empty raw
-      matchedNow = progMatchPc prog `elem` closed
+      advanceConfig (pc, lo, hi)
+        | lo < 0 =
+            FwdVisit . (\t -> (t, -1, -1)) <$> consumingTarget prog ctx pc rep
+        | counterMatchesRep prog pc rep =
+            case counterInfoAt prog pc of
+              Just (_, info) ->
+                let (lo', hi') = clampCountInterval info (lo + 1, hi + 1)
+                 in Just (FwdVisit (pc, lo', hi'))
+              Nothing -> Nothing
+        | otherwise = Nothing
+      (closed, seen) = closureFwd prog ctx emptyFwdSeen raw
+      hasMatch cfgs = any (\(pc, _, _) -> pc == progMatchPc prog) cfgs
+      matchedNow = hasMatch closed
       closed'
         | not (matchedEver || matchedNow) && testBit bits 14 =
-            let (extra, _) = closureFwd prog ctx seen [0]
+            let (extra, _) =
+                  closureFwd prog ctx seen [FwdVisit (0, -1, -1)]
              in closed ++ extra
         | otherwise = closed
-      matched' =
-        matchedEver || matchedNow || progMatchPc prog `elem` closed'
+      matched' = matchedEver || matchedNow || hasMatch closed'
    in (closed', matched')
 
 -- Forward run: the match end, when one exists. 'Nothing'
@@ -561,9 +709,9 @@ fwdRun st startPos mode = do
   case startId of
     Nothing -> pure Nothing
     Just sid0 -> do
-      (pcs0, _, _) <- fwdStateById sid0
+      (configs0, _, _) <- fwdStateById sid0
       let end0 =
-            if progMatchPc prog `elem` pcs0
+            if any (\(pc, _, _) -> pc == progMatchPc prog) configs0
               then Just startPos
               else Nothing
       go candidate sid0 startPos end0
@@ -580,8 +728,15 @@ fwdRun st startPos mode = do
           let prog = envProg env
               ctx = ctxFromBits bits
               (closed, _) =
-                closureFwd prog ctx IntSet.empty [0 | candidate pos]
-              fresh = (closed, progMatchPc prog `elem` closed)
+                closureFwd
+                  prog
+                  ctx
+                  emptyFwdSeen
+                  [FwdVisit (0, -1, -1) | candidate pos]
+              fresh =
+                ( closed
+                , any (\(pc, _, _) -> pc == progMatchPc prog) closed
+                )
           mid <- fwdStateId fresh
           case mid of
             Just i ->
@@ -592,8 +747,8 @@ fwdRun st startPos mode = do
     go candidate sid pos endSoFar
       | pos >= stLen st = pure (Just endSoFar)
       | otherwise = do
-          (pcs, matched, _) <- fwdStateById sid
-          if null pcs && not matched
+          (configs, matched, _) <- fwdStateById sid
+          if null configs && not matched
             then do
               env <- get
               case nextCandidate (envProg env) pos of
@@ -645,22 +800,113 @@ fwdRun st startPos mode = do
 
 -- ---------------------------------------------------------- reverse DFA
 
-reverseClosure ::
-  Program -> V.Vector [(Int, Maybe AssertKind)] -> AssertCtx -> IntSet.IntSet -> IntSet.IntSet
-reverseClosure _ preds ctx set0 = go (IntSet.toList set0) set0
-  where
-    go [] acc = acc
-    go (pc : rest) acc =
-      let new =
-            [ p
-            | (p, mAssert) <- V.unsafeIndex preds pc
-            , not (IntSet.member p acc)
-            , maybe True (\k -> evalAssert k ctx) mAssert
-            ]
-       in go (new ++ rest) (foldr IntSet.insert acc new)
+-- | A reverse state: plain pcs reachable backwards, and
+-- per counter pc the interval of counts reachable
+-- backwards. A counter entry is present when its
+-- interval contains zero.
+type RevState = (IntSet.IntSet, Map.Map Int (Int, Int))
 
--- The cache value carries whether the target state
--- contains pc 0, the only observation a reverse step makes.
+revEntryPresent :: RevState -> Int -> Bool
+revEntryPresent (normal, intervals) pc =
+  IntSet.member pc normal
+    || maybe False (\(lo, _) -> lo == 0) (Map.lookup pc intervals)
+
+revStateSize :: RevState -> Int
+revStateSize (normal, intervals) =
+  IntSet.size normal + Map.size intervals
+
+revKey :: RevState -> (Int, Int)
+revKey (normal, intervals) =
+  ( revStateSize (normal, intervals)
+  , Map.foldlWithKey'
+      ( \h pc (lo, hi) ->
+          ((h * 1099511628211) `xor` pc) * 31 `xor` (lo * 131 + hi)
+      )
+      ( IntSet.foldl'
+          (\h pc -> (h * 1099511628211) `xor` pc)
+          1469598103934665603
+          normal
+      )
+      intervals
+  )
+
+data RevItem = RevPlain !Int | RevCounterEntry !Int
+
+reverseClosure ::
+  Program -> V.Vector [(Int, Maybe AssertKind)] -> AssertCtx -> RevState -> RevState
+reverseClosure prog preds ctx (normal0, intervals0) =
+  go initial normal0 intervals0
+  where
+    initial =
+      [RevPlain pc | pc <- IntSet.toList normal0]
+        ++ [ RevCounterEntry pc
+           | (pc, (lo, _)) <- Map.toList intervals0
+           , lo == 0
+           ]
+    counterExits =
+      Map.fromListWith
+        (++)
+        [ (pc + 1, [pc])
+        | pc <- [0 .. programSize prog - 1]
+        , Just _ <- [counterInfoAt prog pc]
+        ]
+    go [] normal intervals = (normal, intervals)
+    go (item : rest) normal intervals =
+      let pc = case item of
+            RevPlain p -> p
+            RevCounterEntry p -> p
+          (rest1, normal1, intervals1) =
+            foldl'
+              addPred
+              (rest, normal, intervals)
+              (V.unsafeIndex preds pc)
+          (rest2, normal2, intervals2) =
+            foldl'
+              addExit
+              (rest1, normal1, intervals1)
+              (Map.findWithDefault [] pc counterExits)
+       in go rest2 normal2 intervals2
+      where
+        addPred acc (p, mAssert)
+          | maybe True (\k -> evalAssert k ctx) mAssert = addPresent acc p
+          | otherwise = acc
+        addExit acc cpc = case counterInfoAt prog cpc of
+          Just (_, info) ->
+            addInterval
+              acc
+              cpc
+              ( cntMin info
+              , if cntMax info == maxBound
+                  then cntMin info
+                  else cntMax info
+              )
+          Nothing -> acc
+    addPresent (rest, normal, intervals) p =
+      case counterInfoAt prog p of
+        Just _ -> addInterval (rest, normal, intervals) p (0, 0)
+        Nothing
+          | IntSet.member p normal -> (rest, normal, intervals)
+          | otherwise ->
+              (RevPlain p : rest, IntSet.insert p normal, intervals)
+    addInterval (rest, normal, intervals) pc (a, b) =
+      case Map.lookup pc intervals of
+        Just (lo, hi)
+          | lo <= a && b <= hi -> (rest, normal, intervals)
+          | otherwise ->
+              let merged = (min lo a, max hi b)
+                  entryNew = fst merged == 0 && lo /= 0
+               in ( if entryNew then RevCounterEntry pc : rest else rest
+                  , normal
+                  , Map.insert pc merged intervals
+                  )
+        Nothing ->
+          ( if a == 0 then RevCounterEntry pc : rest else rest
+          , normal
+          , Map.insert pc (a, b) intervals
+          )
+
+-- The cache value carries whether the target state has
+-- pc 0 present, the only observation a reverse step makes.
 revTransition ::
   StateId -> Int -> Int -> State DFAEnv (Maybe (StateId, Bool))
 revTransition sid classIdx bits = do
@@ -678,14 +924,14 @@ revTransition sid classIdx bits = do
             ( \e ->
                 e
                   { envWork =
-                      envWork e + IntSet.size state + IntSet.size targetState
+                      envWork e + revStateSize state + revStateSize targetState
                   }
             )
           targetId <- revStateId targetState
           case targetId of
             Nothing -> pure Nothing
             Just tid -> do
-              let entry = (tid, IntSet.member 0 targetState)
+              let entry = (tid, revEntryPresent targetState 0)
               modify'
                 ( \e ->
                     e
@@ -695,7 +941,7 @@ revTransition sid classIdx bits = do
                 )
               pure (Just entry)
 
-revStateId :: IntSet.IntSet -> State DFAEnv (Maybe StateId)
+revStateId :: RevState -> State DFAEnv (Maybe StateId)
 revStateId state = do
   env <- get
   case Map.lookup (revKey state) (envRevStates env) >>= lookup state of
@@ -716,10 +962,10 @@ revStateId state = do
             )
           pure (Just i)
 
-revStateById :: StateId -> State DFAEnv IntSet.IntSet
+revStateById :: StateId -> State DFAEnv RevState
 revStateById (StateId i) = do
   env <- get
-  pure (IntMap.findWithDefault IntSet.empty i (envRevById env))
+  pure (IntMap.findWithDefault (IntSet.empty, Map.empty) i (envRevById env))
 
 -- Pcs from which the match pc is reachable through epsilon
 -- or consuming steps. Once a forward run has matched, it
@@ -733,6 +979,15 @@ livePcs ::
   IntSet.IntSet
 livePcs prog preds byTarget = go [progMatchPc prog] (IntSet.singleton (progMatchPc prog))
   where
+    -- Counter exits reach the continuation, so a counter
+    -- pc is live when its continuation is.
+    counterExits =
+      Map.fromListWith
+        (++)
+        [ (pc + 1, [pc])
+        | pc <- [0 .. programSize prog - 1]
+        , Just _ <- [counterInfoAt prog pc]
+        ]
     go [] acc = acc
     go (pc : rest) acc =
       let new =
@@ -740,6 +995,7 @@ livePcs prog preds byTarget = go [progMatchPc prog] (IntSet.singleton (progMatch
             | p <-
                 map fst (V.unsafeIndex preds pc)
                   ++ Map.findWithDefault [] pc byTarget
+                  ++ Map.findWithDefault [] pc counterExits
             , not (IntSet.member p acc)
             ]
        in go (new ++ rest) (foldr IntSet.insert acc new)
@@ -760,6 +1016,7 @@ consumingByTarget prog =
   where
     targetsOf pc =
       case decodeInst (VU.unsafeIndex (progInsts prog) pc) of
+        ICount _ -> [pc]
         IDispatch idx ->
           [ t
           | (_, _, t) <-
@@ -770,19 +1027,41 @@ consumingByTarget prog =
           | isConsuming prog pc -> [pc + 1]
           | otherwise -> []
 
-computeRev :: DFAEnv -> IntSet.IntSet -> Int -> Int -> IntSet.IntSet
-computeRev env stateNext classIdx bits =
+computeRev :: DFAEnv -> RevState -> Int -> Int -> RevState
+computeRev env (normalNext, intervalsNext) classIdx bits =
   let prog = envProg env
       rep = classRep env classIdx
       ctx = ctxFromBits bits
+      presentTargets =
+        IntSet.toList normalNext
+          ++ [ pc
+             | (pc, (lo, _)) <- Map.toList intervalsNext
+             , lo == 0
+             , not (IntSet.member pc normalNext)
+             ]
       seeds =
         IntSet.fromList
           [ pc
-          | target <- IntSet.toList stateNext
+          | target <- presentTargets
           , pc <- Map.findWithDefault [] target (envConsumingByTarget env)
           , consumingTarget prog ctx pc rep == Just target
           ]
-   in reverseClosure prog (envPreds env) ctx seeds
+      counterSeeds =
+        Map.fromList
+          [ (pc, shifted)
+          | (pc, (lo, hi)) <- Map.toList intervalsNext
+          , Just (_, info) <- [counterInfoAt prog pc]
+          , counterMatchesRep prog pc rep
+          , let shifted = shiftBack info lo hi
+          , fst shifted <= snd shifted
+          ]
+      shiftBack info lo hi
+        | cntMax info == maxBound =
+            ( max 0 (lo - 1)
+            , if hi >= cntMin info then cntMin info else hi - 1
+            )
+        | otherwise = (max 0 (lo - 1), min (hi - 1) (cntMax info - 1))
+   in reverseClosure prog (envPreds env) ctx (seeds, counterSeeds)
 
 -- Reverse run: the leftmost start reaching the match end.
 revRun ::
@@ -803,7 +1082,7 @@ revRun st startPos end mode = do
               prog
               (envPreds env)
               (ctxFromBits bitsEnd)
-              (IntSet.singleton (progMatchPc prog))
+              (IntSet.singleton (progMatchPc prog), Map.empty)
       mid <- revStateId fresh
       case mid of
         Just i ->
@@ -814,7 +1093,7 @@ revRun st startPos end mode = do
     Nothing -> pure Nothing
     Just rid0 -> do
       r0 <- revStateById rid0
-      go candidate rid0 end (IntSet.member 0 r0) Nothing
+      go candidate rid0 end (revEntryPresent r0 0) Nothing
   where
     go candidate rid pos hasZero best = do
       env <- get

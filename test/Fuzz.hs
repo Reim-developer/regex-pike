@@ -24,7 +24,7 @@ import Text.Regex.Pike.Internal
   ( SearchMode (..)
   , Stream (..)
   , compileProgram
-  , programSize
+  , programConfigCount
   , runVMCounted
   , streamFor
   )
@@ -98,7 +98,7 @@ stepBoundHolds pat txt = case compileProgram defaultOptions pat of
   Left _ -> True
   Right prog ->
     let stream = streamFor prog (TE.encodeUtf8 txt)
-        bound = 2 * (stLen stream + 1) * programSize prog
+        bound = 2 * (stLen stream + 1) * programConfigCount prog
         (_, steps) =
           runVMCounted prog stream 0 (stLen stream) Unanchored False
      in steps <= bound

@@ -1,3 +1,5 @@
+{-# LANGUAGE ScopedTypeVariables #-}
+
 -- | The Pike virtual machine.
 --
 -- Thompson NFA simulation with priority-ordered thread lists
@@ -5,12 +7,17 @@
 -- one thread per program counter is live at any position: a
 -- generation-stamped seen array deduplicates epsilon
 -- closure, which bounds work per stream code point by the
--- program size and gives the $O(mn')$ guarantee for a
--- program of $m$ instructions and a stream of $n'$ code
--- points ($n' \le 4n$ for a text of $n$ code points; see
--- @performance.md@). Epsilon closure is an explicit-stack
--- loop; stack frames are program counters and
--- capture-restore records. Capture storage is flat and
+-- number of thread configurations and gives the
+-- $O((m+C)n')$ guarantee for a program of $m$
+-- instructions with $C$ counter configurations and a
+-- stream of $n'$ code points ($n' \le 4n$ for a text of
+-- $n$ code points; see @performance.md@). Epsilon closure
+-- is an explicit-stack loop; stack frames are program
+-- counters, capture-restore records, and counter frames.
+-- Thread lists hold configuration ids: plain instructions
+-- are their own configurations, and counter
+-- configurations (one per distinguishable count) follow
+-- them. Capture storage is flat and
 -- row-major: row @pc@ of a thread list's bank holds the
 -- captures of the highest-priority thread at @pc@ in that
 -- list. Banks swap with the lists, so a thread advanced
@@ -172,8 +179,9 @@ runVM prog stream startPos endLimit mode light =
 -- | Like 'runVM', but also returns the number of thread
 -- steps executed, including when no match is found. The
 -- step count is the machine-independent quantity bounded
--- by 2(n'+1)m for a stream of n' code points and a
--- program of m instructions.
+-- by 2(n'+1)(m+C) for a stream of n' code points, a
+-- program of m instructions, and C counter
+-- configurations.
 runVMCounted ::
   Program ->
   Stream ->
@@ -217,9 +225,9 @@ data VMWorkspace s = VMWorkspace
 -- read, and the work row is reset at every closure entry.
 newVMWorkspace :: Program -> ST s (VMWorkspace s)
 newVMWorkspace prog = do
-  let n = programSize prog
+  let n = programConfigCount prog
       stride = progSlots prog
-      stackCap = 2 * n + 16
+      stackCap = 3 * n + 16
   VMWorkspace stride
     <$> MVU.new n
     <*> MVU.new n
@@ -248,6 +256,7 @@ runVMWith ws prog stream startPos endLimit mode light =
 
 -- | 'runVMCounted' with a shared workspace.
 runVMCountedWith ::
+  forall s.
   VMWorkspace s ->
   Program ->
   Stream ->
@@ -267,11 +276,18 @@ runVMCountedWith ws prog stream startPos endLimit mode light = do
       clist0 = wsClist ws
       nlist0 = wsNlist ws
       seen = wsSeen ws
+      configBase = programSize prog
+      counterBase = progCounterBaseByPc prog
+      counterMin = progCounterMinByPc prog
+      counterMax = progCounterMaxByPc prog
+      counterGreedy = progCounterGreedyByPc prog
+      counterKind = progCounterKindByPc prog
+      counterVal = progCounterValByPc prog
       -- Capture rows are banked per thread list: a thread
       -- advanced into the next list must not overwrite the
-      -- capture row of a same-pc thread still pending in the
-      -- current list (its snapshot is taken later in the same
-      -- pass).
+      -- capture row of a same-configuration thread still
+      -- pending in the current list (its snapshot is taken
+      -- later in the same pass).
       capsS0 = wsCapsS0 ws
       capsS1 = wsCapsS1 ws
       workS = wsWorkS ws
@@ -280,60 +296,117 @@ runVMCountedWith ws prog stream startPos endLimit mode light = do
       stackA = wsStackA ws
       stackB = wsStackB ws
   gen0 <- MVU.unsafeRead (wsGen ws) 0
-  let copyRow src dst rowOff = go 0
+  let -- Copy a capture row between banks. The explicit
+      -- 'ST' signatures on the local helpers keep them
+      -- monomorphic: without them the mutable-vector
+      -- operations generalize over 'PrimMonad' and every
+      -- step pays dictionary dispatch.
+      copyRowTo ::
+        MVU.MVector s Int ->
+        Int ->
+        MVU.MVector s Int ->
+        Int ->
+        ST s ()
+      copyRowTo src srcOff dst dstOff = go 0
         where
-          go s
-            | s >= slots = pure ()
+          go :: Int -> ST s ()
+          go k
+            | k >= slots = pure ()
             | otherwise = do
-                v <- MVU.unsafeRead src (rowOff + s)
-                MVU.unsafeWrite dst s v
-                go (s + 1)
-      commitRow dstS pc = go 0
-        where
-          go s
-            | s >= slots = pure ()
-            | otherwise = do
-                vs <- MVU.unsafeRead workS s
-                MVU.unsafeWrite dstS (pc * stride + s) vs
-                go (s + 1)
-      snapshot srcS pc = go 0
-        where
-          go s
-            | s >= slots = pure ()
-            | otherwise = do
-                vs <- MVU.unsafeRead srcS (pc * stride + s)
-                MVU.unsafeWrite bestS s vs
-                go (s + 1)
+                v <- MVU.unsafeRead src (srcOff + k)
+                MVU.unsafeWrite dst (dstOff + k) v
+                go (k + 1)
+      commitRow :: MVU.MVector s Int -> Int -> ST s ()
+      commitRow dstS pc = copyRowTo workS 0 dstS (pc * stride)
+      snapshot :: MVU.MVector s Int -> Int -> ST s ()
+      snapshot srcS pc = copyRowTo srcS (pc * stride) bestS 0
+      pushPc :: Int -> Int -> ST s ()
       pushPc sp pc = do
         MVU.unsafeWrite stackTag sp 0
         MVU.unsafeWrite stackA sp pc
-      -- Epsilon closure: add pc0 and everything reachable
-      -- from it at stream position pos to the thread list,
-      -- in priority order. Save instructions record the
-      -- stream position; byte and code-point spans are
-      -- derived from stream capture pairs when the match
-      -- completes, since a span endpoint depends on both
-      -- ends of its interval under canonical reordering.
-      addThread dstS srcS list gen len0 pc0 srcRow pos = do
+      pushFrame :: Int -> Int -> Int -> Int -> ST s ()
+      pushFrame sp tag a b = do
+        MVU.unsafeWrite stackTag sp tag
+        MVU.unsafeWrite stackA sp a
+        MVU.unsafeWrite stackB sp b
+      -- Epsilon closure: add the frame's thread and
+      -- everything reachable from it at stream position pos
+      -- to the thread list, in priority order. Save
+      -- instructions record the stream position; byte and
+      -- code-point spans are derived from stream capture
+      -- pairs when the match completes, since a span
+      -- endpoint depends on both ends of its interval under
+      -- canonical reordering. Stack frames: tag 0 visits a
+      -- program counter, tag 1 restores a capture slot,
+      -- tag 2 commits a counter configuration (lazy
+      -- counters commit after their exit closure), and
+      -- tag 3 arrives at a counter with a clamped count.
+      addThread ::
+        MVU.MVector s Int ->
+        MVU.MVector s Int ->
+        MVU.MVector s Int ->
+        Int ->
+        Int ->
+        Int ->
+        Int ->
+        Int ->
+        Int ->
+        Int ->
+        AssertCtx ->
+        ST s Int
+      addThread dstS srcS list gen len0 frameTag frameA frameB srcRow pos ctx = do
         if srcRow < 0
           then MVU.set workS (-1)
-          else copyRow srcS workS (srcRow * stride)
-        pushPc 0 pc0
+          else copyRowTo srcS (srcRow * stride) workS 0
+        pushFrame 0 frameTag frameA frameB
         closure list gen 1 len0
         where
-          ctx = assertCtxAt stream pos
+          closure :: MVU.MVector s Int -> Int -> Int -> Int -> ST s Int
           closure lst g !sp !len
             | sp == 0 = pure len
             | otherwise = do
                 let sp' = sp - 1
                 tag <- MVU.unsafeRead stackTag sp'
-                if tag == 1
-                  then do
+                case tag of
+                  1 -> do
                     slot <- MVU.unsafeRead stackA sp'
                     oldS <- MVU.unsafeRead stackB sp'
                     MVU.unsafeWrite workS slot oldS
                     closure lst g sp' len
-                  else do
+                  2 -> do
+                    cfgId <- MVU.unsafeRead stackA sp'
+                    seenVal <- MVU.unsafeRead seen cfgId
+                    if seenVal == g
+                      then closure lst g sp' len
+                      else do
+                        MVU.unsafeWrite seen cfgId g
+                        commitRow dstS cfgId
+                        MVU.unsafeWrite lst len cfgId
+                        closure lst g sp' (len + 1)
+                  3 -> do
+                    pc <- MVU.unsafeRead stackA sp'
+                    c <- MVU.unsafeRead stackB sp'
+                    -- A star-shaped counter (minimum 0,
+                    -- unbounded) has one identity for entry
+                    -- and loop, as an expanded star's entry
+                    -- split branches to its loop split when
+                    -- the body always consumes: stamp the pc
+                    -- on consumption arrival so a re-entry
+                    -- later in this closure finds it visited
+                    -- and dies instead of stealing captures
+                    -- (regression 014). Bounded and
+                    -- minimum-positive counters keep entry
+                    -- and loop distinct, as their expanded
+                    -- copies do.
+                    case decodeInst (VU.unsafeIndex insts pc) of
+                      ICount _ -> do
+                        if VU.unsafeIndex counterMin pc == 0
+                          && VU.unsafeIndex counterMax pc == maxBound
+                          then MVU.unsafeWrite seen pc g
+                          else pure ()
+                        counterExpand pc c sp' len
+                      _ -> closure lst g sp' len
+                  _ -> do
                     pc <- MVU.unsafeRead stackA sp'
                     seenVal <- MVU.unsafeRead seen pc
                     if seenVal == g
@@ -346,6 +419,7 @@ runVMCountedWith ws prog stream startPos endLimit mode light = do
                           IClass _ -> commit pc
                           IDispatch _ -> commit pc
                           IMatch -> commit pc
+                          ICount _ -> counterExpand pc 0 sp' len
                           IJmp x -> do
                             pushPc sp' x
                             closure lst g (sp' + 1) len
@@ -371,26 +445,80 @@ runVMCountedWith ws prog stream startPos endLimit mode light = do
                                 closure lst g (sp' + 1) len
                             | otherwise -> closure lst g sp' len
             where
+              commit :: Int -> ST s Int
               commit pc = do
                 commitRow dstS pc
                 MVU.unsafeWrite lst len pc
                 closure lst g (sp - 1) (len + 1)
+              -- Expand a counter arrival with clamped count
+              -- c. The consume configuration commits in
+              -- greed order relative to the exit closure; an
+              -- arrival whose configuration is already
+              -- stamped is dominated by the earlier thread
+              -- at that configuration, exactly as a second
+              -- arrival at an expanded copy is dominated.
+              counterExpand :: Int -> Int -> Int -> Int -> ST s Int
+              counterExpand pc c sp' lenC = do
+                let cfgId = VU.unsafeIndex counterBase pc + c
+                    canExit = c >= VU.unsafeIndex counterMin pc
+                    canConsume = c < VU.unsafeIndex counterMax pc
+                    greedy = VU.unsafeIndex counterGreedy pc == 1
+                case (canExit, canConsume, greedy) of
+                  (True, True, True) -> do
+                    pushPc sp' (pc + 1)
+                    pushFrame (sp' + 1) 2 cfgId 0
+                    closure lst g (sp' + 2) lenC
+                  (True, True, False) -> do
+                    pushFrame sp' 2 cfgId 0
+                    pushPc (sp' + 1) (pc + 1)
+                    closure lst g (sp' + 2) lenC
+                  (True, False, _) -> do
+                    pushPc sp' (pc + 1)
+                    closure lst g (sp' + 1) lenC
+                  (False, True, _) -> do
+                    pushFrame sp' 2 cfgId 0
+                    closure lst g (sp' + 1) lenC
+                  (False, False, _) -> closure lst g sp' lenC
+      counterMatches :: Int -> Word32 -> Bool
+      counterMatches pc cp =
+        if VU.unsafeIndex counterKind pc == 0
+          then cp == fromIntegral (VU.unsafeIndex counterVal pc)
+          else
+            classMember
+              (V.unsafeIndex classes (VU.unsafeIndex counterVal pc))
+              cp
       -- Process one thread list at position pos: consuming
       -- instructions that match the stream code point at pos
       -- advance into the next list; IMatch snapshots the
       -- captures and (unless longest) cuts the rest.
+      process ::
+        MVU.MVector s Int ->
+        MVU.MVector s Int ->
+        Int ->
+        MVU.MVector s Int ->
+        MVU.MVector s Int ->
+        Int ->
+        Int ->
+        Int ->
+        ST s (Int, Bool, Int)
       process clist clistS clistLen nlist nlistS ngen pos steps0 =
         go 0 0 False steps0
         where
           nextCp = if pos < limit then streamCpInt stream pos else -1
           ctx = assertCtxAt stream pos
+          ctxNext = assertCtxAt stream (pos + 1)
+          go :: Int -> Int -> Bool -> Int -> ST s (Int, Bool, Int)
           go !i !nlen !matched !steps
             | i >= clistLen = pure (nlen, matched, steps)
             | otherwise = do
-                pc <- MVU.unsafeRead clist i
+                cfgId <- MVU.unsafeRead clist i
+                let pc =
+                      if cfgId < configBase
+                        then cfgId
+                        else VU.unsafeIndex (progConfigPc prog) cfgId
                 case decodeInst (VU.unsafeIndex insts pc) of
                   IChar c
-                    | nextCp == fromIntegral c -> advance pc
+                    | nextCp == fromIntegral c -> advance cfgId pc
                     | otherwise -> go (i + 1) nlen matched (steps + 1)
                   IAny dotAll crlf
                     | nextCp >= 0
@@ -399,14 +527,14 @@ runVMCountedWith ws prog stream startPos endLimit mode light = do
                                       && (not crlf || nextCp /= 13)
                                   )
                            ) ->
-                        advance pc
+                        advance cfgId pc
                     | otherwise -> go (i + 1) nlen matched (steps + 1)
                   IClass idx
                     | nextCp >= 0
                         && classMember
                           (V.unsafeIndex classes idx)
                           (fromIntegral nextCp) ->
-                        advance pc
+                        advance cfgId pc
                     | otherwise -> go (i + 1) nlen matched (steps + 1)
                   IDispatch idx
                     | nextCp >= 0 ->
@@ -414,18 +542,25 @@ runVMCountedWith ws prog stream startPos endLimit mode light = do
                           (V.unsafeIndex (progDispatches prog) idx)
                           (\k -> evalAssert k ctx)
                           (fromIntegral nextCp) of
-                          Just target -> advanceTo target pc
+                          Just target -> advanceTo target cfgId
                           Nothing -> go (i + 1) nlen matched (steps + 1)
                     | otherwise -> go (i + 1) nlen matched (steps + 1)
+                  ICount _
+                    | nextCp >= 0
+                        && counterMatches pc (fromIntegral nextCp) ->
+                        advanceCounter cfgId pc
+                    | otherwise -> go (i + 1) nlen matched (steps + 1)
                   IMatch -> do
-                    snapshot clistS pc
+                    snapshot clistS cfgId
                     if longest
                       then go (i + 1) nlen True (steps + 1)
                       else pure (nlen, True, steps + 1)
                   _ -> go (i + 1) nlen matched (steps + 1)
             where
-              advance pc = advanceTo (pc + 1) pc
-              advanceTo target pc = do
+              advance :: Int -> Int -> ST s (Int, Bool, Int)
+              advance cfgId pc = advanceTo (pc + 1) cfgId
+              advanceTo :: Int -> Int -> ST s (Int, Bool, Int)
+              advanceTo target cfgId = do
                 nlen' <-
                   addThread
                     nlistS
@@ -433,10 +568,35 @@ runVMCountedWith ws prog stream startPos endLimit mode light = do
                     nlist
                     ngen
                     nlen
+                    0
                     target
-                    pc
+                    0
+                    cfgId
                     (pos + 1)
+                    ctxNext
                 go (i + 1) nlen' matched (steps + 1)
+              advanceCounter :: Int -> Int -> ST s (Int, Bool, Int)
+              advanceCounter cfgId pc = do
+                let c = VU.unsafeIndex (progConfigCount prog) cfgId
+                    cNext =
+                      if VU.unsafeIndex counterMax pc == maxBound
+                        then min (c + 1) (VU.unsafeIndex counterMin pc)
+                        else c + 1
+                nlen' <-
+                  addThread
+                    nlistS
+                    clistS
+                    nlist
+                    ngen
+                    nlen
+                    3
+                    pc
+                    cNext
+                    cfgId
+                    (pos + 1)
+                    ctxNext
+                go (i + 1) nlen' matched (steps + 1)
+      finish :: Bool -> Int -> Int -> ST s (Maybe VMResult, Int)
       finish matched steps gen = do
         MVU.unsafeWrite (wsGen ws) 0 (gen + 2)
         if not matched
@@ -460,6 +620,17 @@ runVMCountedWith ws prog stream startPos endLimit mode light = do
         Prefiltered firstSet prefixes _ ->
           isCandidateAt stream firstSet prefixes pos
             && (not graphemeMode || isGraphemeBoundary stream pos)
+      loop ::
+        MVU.MVector s Int ->
+        MVU.MVector s Int ->
+        MVU.MVector s Int ->
+        MVU.MVector s Int ->
+        Int ->
+        Int ->
+        Int ->
+        Bool ->
+        Int ->
+        ST s (Maybe VMResult, Int)
       loop clist clistS nlist nlistS !gen !pos !clistLen !matched !steps
         | gen > 1000000000000 = do
             MVU.set seen 0
@@ -492,8 +663,11 @@ runVMCountedWith ws prog stream startPos endLimit mode light = do
                     gen
                     clistLen
                     0
+                    0
+                    0
                     (-1)
                     pos
+                    (assertCtxAt stream pos)
                 else pure clistLen
             (nlistLen, matchedNow, steps') <-
               process

@@ -26,6 +26,7 @@ import Text.Regex.Pike.Internal
   ( SearchMode (..)
   , Stream (..)
   , compileProgram
+  , programConfigCount
   , programSize
   , runVMCounted
   , streamFor
@@ -87,7 +88,7 @@ attack pat txt expectedMatch =
         error "unreachable"
       Right p -> pure p
     let stream = streamFor prog (TE.encodeUtf8 txt)
-        bound = 2 * (stLen stream + 1) * programSize prog
+        bound = 2 * (stLen stream + 1) * programConfigCount prog
         (res, steps) =
           runVMCounted prog stream 0 (stLen stream) Unanchored False
     assertBool
