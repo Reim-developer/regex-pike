@@ -51,9 +51,6 @@
   definitions in every mode, matching RE2 and Rust `regex`.
 - Repetition bound raised from 1000 to 1000000; default
   program-size cap raised to 1000000 instructions.
-- Benchmarks migrated to criterion; performance.md
-  regenerated from criterion output.
-- API reference moved to docs/api.md; README formalized.
 - Fixed: the lazy marker after a counted repetition in
   x-mode (`(?x)a{3}?`) was parsed as an optional repetition
   when whitespace separated the count from the marker.
