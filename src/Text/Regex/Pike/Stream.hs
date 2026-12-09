@@ -33,7 +33,7 @@ module Text.Regex.Pike.Stream
   , bytePosAt
   , charPosAt
   , isOrigBoundary
-  , isCharBoundary
+  , atCharBoundary
   , isGraphemeBoundary
   , isWordBoundaryUax
   , isSentenceBoundary
@@ -45,11 +45,13 @@ module Text.Regex.Pike.Stream
   , byteSpanOf
   ) where
 
+import Control.Monad.ST (runST)
 import Data.Bits ((.&.), (.|.))
 import qualified Data.ByteString as BS
 import qualified Data.ByteString.Unsafe as BSU
 import Data.List (sortBy)
 import Data.Ord (comparing)
+import Data.STRef (modifySTRef', newSTRef, readSTRef)
 import qualified Data.Vector as V
 import qualified Data.Vector.Unboxed as VU
 import Data.Word (Word32, Word8)
@@ -109,6 +111,10 @@ data Stream = Stream
     stOrigLen :: !Int
   , -- | Byte length of the input.
     stByteLen :: !Int
+  , -- | Indexing operations performed while constructing
+    -- the boundary flags: one per vector read, or per list
+    -- cell traversed by a list index.
+    stBuildWork :: !Int
   }
   deriving (Show)
 
@@ -152,14 +158,25 @@ buildStreamAscii needs bytes =
           then boolVec (sentenceBoundaries origCps)
           else VU.replicate (n + 1) False
       base = flagOrig .|. flagChar .|. flagCanonical .|. flagUnit
-      flags
-        | needs == noNeeds = VU.replicate (n + 1) base
-        | otherwise =
-            VU.generate (n + 1) $ \pos ->
-              base
-                .|. (if VU.unsafeIndex graphemeVec pos then flagGrapheme else 0)
-                .|. (if VU.unsafeIndex wordVec pos then flagWord else 0)
-                .|. (if VU.unsafeIndex sentenceVec pos then flagSentence else 0)
+      (flags, buildWork)
+        | needs == noNeeds = (VU.replicate (n + 1) base, n + 1)
+        | otherwise = runST $ do
+            workRef <- newSTRef 0
+            let rd v i = do
+                  modifySTRef' workRef (+ 1)
+                  pure (VU.unsafeIndex v i)
+            fs <- VU.generateM (n + 1) $ \pos -> do
+              g <- rd graphemeVec pos
+              w <- rd wordVec pos
+              s <- rd sentenceVec pos
+              pure
+                ( base
+                    .|. (if g then flagGrapheme else 0)
+                    .|. (if w then flagWord else 0)
+                    .|. (if s then flagSentence else 0)
+                )
+            work <- readSTRef workRef
+            pure (fs, work)
       identity = VU.enumFromN 0 (n + 1)
    in Stream
         { stCps = cpsVec
@@ -172,6 +189,7 @@ buildStreamAscii needs bytes =
         , stLen = n
         , stOrigLen = n
         , stByteLen = n
+        , stBuildWork = buildWork
         }
 
 buildStreamGeneral :: Bool -> Needs -> BS.ByteString -> Stream
@@ -226,9 +244,6 @@ buildStreamGeneral canonical needs bytes =
               ]
           )
       prefixMaxVec = VU.scanl max (-1) lastAtFirstVec
-      reportable pos = VU.unsafeIndex prefixMaxVec pos < pos
-      charBoundary pos =
-        VU.unsafeIndex origPosVec (VU.unsafeIndex charPosVec pos) == pos
       bytePosVec =
         VU.generate (streamLen + 1) $ \pos ->
           VU.unsafeIndex byteOffsVec (VU.unsafeIndex charPosVec pos)
@@ -251,32 +266,81 @@ buildStreamGeneral canonical needs bytes =
               else replicate (origLen + 1) False
           )
       cpsVec = VU.fromList cps
-      uaxFlagsAt charIdx =
-        (if V.unsafeIndex graphemeFlags charIdx then flagGrapheme else 0)
-          .|. (if V.unsafeIndex wordFlags charIdx then flagWord else 0)
-          .|. (if V.unsafeIndex sentenceFlags charIdx then flagSentence else 0)
-      flags =
-        VU.generate (streamLen + 1) $ \pos ->
-          (if reportable pos then flagOrig else 0)
-            .|. (if charBoundary pos then flagChar else 0)
-            .|. ( if charBoundary pos
-                    then uaxFlagsAt (VU.unsafeIndex charPosVec pos)
-                    else 0
-                )
-            .|. ( if pos == 0
-                    || pos == streamLen
-                    || cccOf (VU.unsafeIndex cpsVec pos) == 0
-                    then flagCanonical
-                    else 0
-                )
-            .|. ( if pos == 0
-                    || pos == streamLen
-                    || ( cccOf (VU.unsafeIndex cpsVec pos) == 0
-                           && not (hangulChainAt cpsVec pos)
-                       )
-                    then flagUnit
-                    else 0
-                )
+      (flags, buildWork) = runST $ do
+        workRef <- newSTRef 0
+        let rd v i = do
+              modifySTRef' workRef (+ 1)
+              pure (VU.unsafeIndex v i)
+            rdV v i = do
+              modifySTRef' workRef (+ 1)
+              pure (V.unsafeIndex v i)
+            -- Whether a canonical unit continues across
+            -- the position because of a Hangul jamo
+            -- sequence: a V jamo after an L jamo, or a T
+            -- jamo after an L+V pair. A bare V does not
+            -- chain to T: V+T without a preceding L
+            -- composes to nothing, so the boundary between
+            -- them exists in every canonically equivalent
+            -- form and a unit boundary must fall there.
+            hangulChain pos
+              | pos <= 0 || pos >= streamLen = pure False
+              | otherwise = do
+                  cur <- rd cpsVec pos
+                  prev <- rd cpsVec (pos - 1)
+                  if isV cur && isL prev
+                    then pure True
+                    else
+                      if isT cur && isV prev && pos >= 2
+                        then do
+                          prev2 <- rd cpsVec (pos - 2)
+                          pure (isL prev2)
+                        else pure False
+              where
+                isL x = x >= 0x1100 && x < 0x1160
+                isV x = x >= 0x1160 && x < 0x11A8
+                isT x = x >= 0x11A8 && x < 0x1200
+        fs <- VU.generateM (streamLen + 1) $ \pos -> do
+          prefixMaxVal <- rd prefixMaxVec pos
+          charPosVal <- rd charPosVec pos
+          origPosVal <- rd origPosVec charPosVal
+          let atCharBoundary = origPosVal == pos
+          uax <-
+            if atCharBoundary
+              then do
+                g <- rdV graphemeFlags charPosVal
+                w <- rdV wordFlags charPosVal
+                s <- rdV sentenceFlags charPosVal
+                pure
+                  ( (if g then flagGrapheme else 0)
+                      .|. (if w then flagWord else 0)
+                      .|. (if s then flagSentence else 0)
+                  )
+              else pure 0
+          canonicalFlag <-
+            if pos == 0 || pos == streamLen
+              then pure flagCanonical
+              else do
+                cp <- rd cpsVec pos
+                pure (if cccOf cp == 0 then flagCanonical else 0)
+          unitFlag <-
+            if pos == 0 || pos == streamLen
+              then pure flagUnit
+              else do
+                cp <- rd cpsVec pos
+                if cccOf cp /= 0
+                  then pure 0
+                  else do
+                    chained <- hangulChain pos
+                    pure (if chained then 0 else flagUnit)
+          pure
+            ( (if prefixMaxVal < pos then flagOrig else 0)
+                .|. (if atCharBoundary then flagChar else 0)
+                .|. uax
+                .|. canonicalFlag
+                .|. unitFlag
+            )
+        work <- readSTRef workRef
+        pure (fs, work)
    in Stream
         { stCps = cpsVec
         , stOwner = ownerVec
@@ -288,6 +352,7 @@ buildStreamGeneral canonical needs bytes =
         , stLen = streamLen
         , stOrigLen = origLen
         , stByteLen = byteLen
+        , stBuildWork = buildWork
         }
 
 -- Place the combining marks of each normalization segment
@@ -365,9 +430,9 @@ isOrigBoundary = hasFlag flagOrig
 
 -- | Whether a stream position is a character boundary: the
 -- original code points before it form a prefix of the text.
-isCharBoundary :: Stream -> Int -> Bool
-isCharBoundary = hasFlag flagChar
-{-# INLINE isCharBoundary #-}
+atCharBoundary :: Stream -> Int -> Bool
+atCharBoundary = hasFlag flagChar
+{-# INLINE atCharBoundary #-}
 
 -- | Whether a stream position is an extended grapheme
 -- cluster boundary. Always 'False' when the stream was built
@@ -403,27 +468,6 @@ isCanonicalBoundary = hasFlag flagCanonical
 isUnitBoundary :: Stream -> Int -> Bool
 isUnitBoundary = hasFlag flagUnit
 {-# INLINE isUnitBoundary #-}
-
--- Whether a canonical unit continues across the stream
--- position @pos@ because of a Hangul jamo sequence: a V
--- jamo after an L jamo, or a T jamo after an L+V pair.
--- A bare V does not chain to T: V+T without a preceding L
--- composes to nothing, so the boundary between them exists
--- in every canonically equivalent form and a unit boundary
--- must fall there. The stream is decomposed, so precomposed
--- syllables appear as their jamo and need no separate case.
-hangulChainAt :: VU.Vector Word32 -> Int -> Bool
-hangulChainAt cps pos
-  | pos <= 0 || pos >= VU.length cps = False
-  | isV cur && isL prev = True
-  | isT cur && isV prev && pos >= 2 && isL (VU.unsafeIndex cps (pos - 2)) = True
-  | otherwise = False
-  where
-    cur = VU.unsafeIndex cps pos
-    prev = VU.unsafeIndex cps (pos - 1)
-    isL x = x >= 0x1100 && x < 0x1160
-    isV x = x >= 0x1160 && x < 0x11A8
-    isT x = x >= 0x11A8 && x < 0x1200
 
 -- | Stream position of an original code-point boundary.
 streamPosOfChar :: Stream -> Int -> Int
