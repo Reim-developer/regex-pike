@@ -384,7 +384,7 @@ buildSegmentAutomaton mode ordered canonical targetLists =
     marksOf (seg : _) = fragMarks seg
     marksOf [] = []
     acceptConfig :: SegConfig -> Bool
-    acceptConfig (sid, _, _) = sid == emptySid
+    acceptConfig (sid, owed, _) = sid == emptySid && null owed
     normalizeConfig :: SegConfig -> SegConfig
     normalizeConfig cfg@(sid, owed, done)
       | acceptConfig cfg = (emptySid, [], True)
@@ -393,7 +393,7 @@ buildSegmentAutomaton mode ordered canonical targetLists =
             | fragStarter seg == Nothing ->
                 normalizeConfig (suffixId rest, owed, True)
           _ -> cfg
-      | null owed = normalizeConfig (sid, [], False)
+      | null owed = normalizeConfig (sid, marksOf (segsOf sid), False)
       | otherwise = cfg
     neededCps cfg@(sid, owed, done)
       | acceptConfig cfg = []

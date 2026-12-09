@@ -138,6 +138,7 @@ test-suite regex-pike-test
     Regressions.R036_XModeLazyMarker
     Regressions.R037_FoldedComplementCompileTime
     Regressions.R038_EmptyLiteralAlternation
+    Regressions.R039_SegmentSuffixMarks
   hs-source-dirs:  test
   build-depends:
     base,
