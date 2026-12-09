@@ -70,7 +70,6 @@ module Text.Regex.Pike
 import Control.Monad.ST (runST)
 import Control.Monad.ST.Unsafe (unsafeInterleaveST)
 import qualified Data.ByteString as BS
-import qualified Data.IntSet as IntSet
 import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
 import Data.Text.Encoding.Error (lenientDecode)
@@ -81,6 +80,7 @@ import Text.Regex.Pike.Compiler (CompileParams (..), compileAst)
 import Text.Regex.Pike.DFA (DFAEnv, mkDFAEnv, searchWithDFA)
 import Text.Regex.Pike.Error
 import Text.Regex.Pike.Parser (parsePattern)
+import Text.Regex.Pike.Prefilter (mkFirstSet)
 import Text.Regex.Pike.Program (Program (..))
 import Text.Regex.Pike.Stream
   ( Needs (..)
@@ -359,8 +359,8 @@ streamFor prog bytes =
 modeFor :: Program -> SearchMode
 modeFor prog
   | progAnchored prog = Anchored
-  | not (null firstSet) =
-      Prefiltered (IntSet.fromList (map fromIntegral firstSet)) prefixes
+  | not (null firstSet) || progLiteral prog /= Nothing =
+      Prefiltered (mkFirstSet firstSet) prefixes (progLiteral prog)
   | otherwise = Unanchored
   where
     prefixes = progPrefixes prog

@@ -14,6 +14,9 @@ module Text.Regex.Pike.Internal
   , decodeInst
   , VMResult (..)
   , SearchMode (..)
+  , FirstSet
+  , mkFirstSet
+  , LiteralInfo (..)
   , Needs (..)
   , Stream (..)
   , DFAEnv
@@ -136,6 +139,7 @@ import Text.Regex.Pike.Compiler (CompileParams (..), compileAst)
 import Text.Regex.Pike.DFA (DFAEnv, mkDFAEnv, searchWithDFA)
 import Text.Regex.Pike.Error (Error)
 import Text.Regex.Pike.Parser (parsePattern)
+import Text.Regex.Pike.Prefilter (FirstSet, LiteralInfo (..), mkFirstSet)
 import Text.Regex.Pike.Program
   ( Class
   , Inst (..)

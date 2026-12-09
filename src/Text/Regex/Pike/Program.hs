@@ -26,6 +26,7 @@ import qualified Data.Vector.Unboxed as VU
 import Data.Word (Word32, Word64)
 
 import Text.Regex.Pike.AST (AssertKind (..))
+import Text.Regex.Pike.Prefilter (LiteralInfo)
 import Text.Regex.Pike.Unicode (Ranges, rangesPairs)
 
 -- | A VM instruction. Instructions are stored packed into
@@ -249,6 +250,9 @@ data Program = Program
   , -- | First stream code points of a match, when usable as
     -- a prefilter.
     progFirstCps :: ![Word32]
+  , -- | Required literal at a bounded distance from the
+    -- match start, when one exists.
+    progLiteral :: !(Maybe LiteralInfo)
   , progLongest :: !Bool
   , -- | Whether the input stream is canonically decomposed.
     progCanonical :: !Bool

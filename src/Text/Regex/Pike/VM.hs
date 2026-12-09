@@ -42,14 +42,18 @@ module Text.Regex.Pike.VM
   ) where
 
 import Control.Monad.ST (ST, runST)
-import qualified Data.IntSet as IntSet
 import qualified Data.Vector as V
 import qualified Data.Vector.Unboxed as VU
 import qualified Data.Vector.Unboxed.Mutable as MVU
 import Data.Word (Word32)
 
 import Text.Regex.Pike.AST (AssertKind (..))
-import Text.Regex.Pike.Prefilter (findCandidate, isCandidateAt)
+import Text.Regex.Pike.Prefilter
+  ( FirstSet
+  , LiteralInfo
+  , findCandidate
+  , isCandidateAt
+  )
 import Text.Regex.Pike.Program
 import Text.Regex.Pike.Stream
 import Text.Regex.Pike.Unicode.Posix (isWordChar, isWordCharAscii)
@@ -75,7 +79,7 @@ data SearchMode
     -- skip directly to the next candidate while no thread
     -- is live. The search remains a single pass: every
     -- position is processed at most once.
-    Prefiltered !IntSet.IntSet ![[Word32]]
+    Prefiltered !FirstSet ![[Word32]] !(Maybe LiteralInfo)
 
 -- | Assertion context at a stream position: neighbouring
 -- stream code points (@-1@ at the edges) and boundary
@@ -453,16 +457,24 @@ runVMCountedWith ws prog stream startPos endLimit mode light = do
         Unanchored ->
           isOrigBoundary stream pos
             && (not graphemeMode || isGraphemeBoundary stream pos)
-        Prefiltered firstCps prefixes ->
-          isCandidateAt stream firstCps prefixes pos
+        Prefiltered firstSet prefixes _ ->
+          isCandidateAt stream firstSet prefixes pos
             && (not graphemeMode || isGraphemeBoundary stream pos)
       loop clist clistS nlist nlistS !gen !pos !clistLen !matched !steps
         | gen > 1000000000000 = do
             MVU.set seen 0
             loop clist clistS nlist nlistS 1 pos clistLen matched steps
-        | clistLen == 0 && not matched, Prefiltered firstCps prefixes <- mode =
-            case findCandidate stream firstCps prefixes pos limit of
-              Nothing -> finish False steps
+        | clistLen == 0 && not matched, Prefiltered firstSet prefixes lit <- mode =
+            case
+              findCandidate
+                stream
+                firstSet
+                prefixes
+                lit
+                (\p -> not graphemeMode || isGraphemeBoundary stream p)
+                pos
+                limit of
+              Nothing -> finish False steps gen
               Just cand
                 | cand > pos ->
                     loop clist clistS nlist nlistS gen cand 0 matched steps
@@ -495,10 +507,10 @@ runVMCountedWith ws prog stream startPos endLimit mode light = do
                 steps
             let matched' = matched || matchedNow
             if pos >= limit
-              then finish matched' steps'
+              then finish matched' steps' gen
               else
                 if nlistLen == 0 && (matched' || isAnchored)
-                  then finish matched' steps'
+                  then finish matched' steps' gen
                   else
                     loop
                       nlist

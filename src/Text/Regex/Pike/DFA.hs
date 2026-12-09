@@ -45,7 +45,10 @@ import qualified Data.Vector.Unboxed as VU
 import Data.Word (Word32)
 
 import Text.Regex.Pike.AST (AssertKind (..))
-import Text.Regex.Pike.Prefilter (isCandidateAt)
+import Text.Regex.Pike.Prefilter
+  ( findCandidate
+  , isCandidateAt
+  )
 import Text.Regex.Pike.Program
 import Text.Regex.Pike.Stream
 import Text.Regex.Pike.Unicode.Posix (isWordChar, isWordCharAscii)
@@ -368,8 +371,8 @@ candidateOf prog mode st pos =
   graphemeOk && case mode of
     Anchored -> False
     Unanchored -> isOrigBoundary st pos
-    Prefiltered firstCps prefixes ->
-      isCandidateAt st firstCps prefixes pos
+    Prefiltered firstSet prefixes _ ->
+      isCandidateAt st firstSet prefixes pos
   where
     graphemeOk =
       not (progGraphemeMode prog) || isGraphemeBoundary st pos
@@ -538,22 +541,7 @@ fwdRun st startPos mode = do
   let prog = envProg env
       candidate = candidateOf prog mode st
       bits0 = ctxBitsAt (envBitMask env) st candidate startPos
-  -- The initial closure depends only on the context bits;
-  -- caching its state id keeps repeated searches (findAll)
-  -- from re-walking the program's epsilon graph per match.
-  startId <- case IntMap.lookup bits0 (envFwdStart env) of
-    Just cached -> pure (Just cached)
-    Nothing -> do
-      let ctx0 = ctxFromBits bits0
-          (closed0, _) =
-            closureFwd prog ctx0 IntSet.empty [0 | candidate startPos]
-          fresh = (closed0, progMatchPc prog `elem` closed0)
-      mid <- fwdStateId fresh
-      case mid of
-        Just i ->
-          modify' (\e -> e {envFwdStart = IntMap.insert bits0 i (envFwdStart e)})
-        Nothing -> pure ()
-      pure mid
+  startId <- startStateFor candidate bits0 startPos
   case startId of
     Nothing -> pure Nothing
     Just sid0 -> do
@@ -564,26 +552,77 @@ fwdRun st startPos mode = do
               else Nothing
       go candidate sid0 startPos end0
   where
+    -- The initial closure depends only on the context
+    -- bits; caching its state id keeps repeated searches
+    -- (findAll) from re-walking the program's epsilon
+    -- graph per match.
+    startStateFor candidate bits pos = do
+      env <- get
+      case IntMap.lookup bits (envFwdStart env) of
+        Just cached -> pure (Just cached)
+        Nothing -> do
+          let prog = envProg env
+              ctx = ctxFromBits bits
+              (closed, _) =
+                closureFwd prog ctx IntSet.empty [0 | candidate pos]
+              fresh = (closed, progMatchPc prog `elem` closed)
+          mid <- fwdStateId fresh
+          case mid of
+            Just i ->
+              modify'
+                (\e -> e {envFwdStart = IntMap.insert bits i (envFwdStart e)})
+            Nothing -> pure ()
+          pure mid
     go candidate sid pos endSoFar
       | pos >= stLen st = pure (Just endSoFar)
       | otherwise = do
-          env <- get
-          let classIdx = classOf env (streamCpOrZero pos)
-              bits = ctxBitsAt (envBitMask env) st candidate (pos + 1)
-          target <- fwdTransition sid classIdx bits
-          case target of
-            Nothing -> pure Nothing
-            Just (tid, hasMatch, matched', canExtend) -> do
-              let end' =
-                    if hasMatch
-                      then Just (pos + 1)
-                      else endSoFar
-              -- After a match, new starts are no longer
-              -- injected, so the run can stop when no live
-              -- consuming pc remains to extend it.
-              if matched' && not canExtend
-                then pure (Just end')
-                else go candidate tid (pos + 1) end'
+          (pcs, matched, _) <- fwdStateById sid
+          if null pcs && not matched
+            then do
+              env <- get
+              case nextCandidate (envProg env) pos of
+                Nothing -> pure (Just endSoFar)
+                Just cand -> do
+                  let bits = ctxBitsAt (envBitMask env) st candidate cand
+                  msid <- startStateFor candidate bits cand
+                  case msid of
+                    Nothing -> pure Nothing
+                    Just sid' -> go candidate sid' cand endSoFar
+            else step candidate sid pos endSoFar
+    -- With no live threads and no match yet, positions
+    -- before the next candidate cannot change the state:
+    -- consuming from the empty state stays empty and
+    -- start injection happens only at candidates. Jump
+    -- straight to the next candidate.
+    nextCandidate prog pos = case mode of
+      Prefiltered firstSet prefixes lit ->
+        findCandidate
+          st
+          firstSet
+          prefixes
+          lit
+          (\p -> not (progGraphemeMode prog) || isGraphemeBoundary st p)
+          (pos + 1)
+          (stLen st)
+      _ -> Nothing
+    step candidate sid pos endSoFar = do
+      env <- get
+      let classIdx = classOf env (streamCpOrZero pos)
+          bits = ctxBitsAt (envBitMask env) st candidate (pos + 1)
+      target <- fwdTransition sid classIdx bits
+      case target of
+        Nothing -> pure Nothing
+        Just (tid, hasMatch, matched', canExtend) -> do
+          let end' =
+                if hasMatch
+                  then Just (pos + 1)
+                  else endSoFar
+          -- After a match, new starts are no longer
+          -- injected, so the run can stop when no live
+          -- consuming pc remains to extend it.
+          if matched' && not canExtend
+            then pure (Just end')
+            else go candidate tid (pos + 1) end'
     streamCpOrZero pos = case streamCpAt st pos of
       Just cp -> cp
       Nothing -> 0

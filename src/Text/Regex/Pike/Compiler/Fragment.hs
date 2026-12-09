@@ -27,11 +27,13 @@ module Text.Regex.Pike.Compiler.Fragment
   , buildFragmentAutomaton
   , automatonBound
   , automatonFirstCps
+  , automatonMaxLen
   , fragBound
   , fragmentFirstCps
   ) where
 
 import Data.Bits (xor)
+import Data.List (sortBy)
 #if !MIN_VERSION_base(4,20,0)
 import Data.List (foldl')
 #endif
@@ -112,6 +114,39 @@ automatonFirstCps auto = case auStates auto of
      in if null ranges || total > 256
           then Nothing
           else Just (concatMap (\(lo, hi) -> [lo .. hi]) ranges)
+
+-- | Longest stream sequence an automaton accepts, in
+-- transitions, when the automaton is acyclic. Segment
+-- and exact automata progress through configurations, so
+-- they are acyclic; a cycle (or truncation) yields
+-- 'Nothing'.
+automatonMaxLen :: Automaton -> Maybe Int
+automatonMaxLen auto
+  | auTruncated auto = Nothing
+  | otherwise = fst (go (auStart auto) Set.empty Map.empty)
+  where
+    states = V.fromList (auStates auto)
+    go i visiting memo
+      | Set.member i visiting = (Nothing, memo)
+      | otherwise = case Map.lookup i memo of
+          Just v -> (v, memo)
+          Nothing ->
+            let info = V.unsafeIndex states i
+                visiting' = Set.insert i visiting
+                step (acc, m) tr = case acc of
+                  Nothing -> (Nothing, m)
+                  Just accBest -> case go (trTarget tr) visiting' m of
+                    (Just sub, m') -> (Just (max accBest (sub + 1)), m')
+                    (Nothing, m') -> (Nothing, m')
+                (best, memo') =
+                  foldl'
+                    step
+                    (Just (if asiAccept info then 0 else -1), memo)
+                    (asiTransitions info)
+                result = case best of
+                  Just v | v >= 0 -> Just v
+                  _ -> Nothing
+             in (result, Map.insert i result memo')
 
 -- | Instruction bound of a fragment.
 fragBound :: Bool -> FragData -> Int

@@ -24,6 +24,7 @@ import Test.Tasty.HUnit (assertBool, assertEqual, testCase)
 import Text.Regex.Pike
 import Text.Regex.Pike.Internal
   ( SearchMode (..)
+  , mkFirstSet
   , Stream (..)
   , VMResult (..)
   , compileProgram
@@ -31,7 +32,6 @@ import Text.Regex.Pike.Internal
   , runVM
   , streamFor
   )
-import qualified Data.IntSet as IntSet
 
 tests :: TestTree
 tests =
@@ -45,7 +45,7 @@ tests =
                 bytes = TE.encodeUtf8 txt
                 stream = streamFor prog bytes
                 bound = 2 * (BS.length bytes + 1) * programSize prog
-                mode = Prefiltered (IntSet.singleton 97) [[97]]
+                mode = Prefiltered (mkFirstSet [97]) [[97]] Nothing
             case runVM prog stream 0 (stLen stream) mode False of
               Just res ->
                 assertBool

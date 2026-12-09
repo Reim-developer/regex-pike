@@ -22,6 +22,8 @@ module Text.Regex.Pike.AST
   , exactLiteral
   , streamPrefixes
   , firstCps
+  , streamLenRange
+  , requiredLiteral
   ) where
 
 import qualified Data.Text as T
@@ -516,3 +518,150 @@ unionCps a b = a ++ [x | x <- b, x `notElem` a]
 
 dedup :: Eq a => [a] -> [a]
 dedup = foldr (\x acc -> if x `elem` acc then acc else x : acc) []
+
+-- ---------------------------------------------------------- required literals
+
+-- | Bounds on the number of stream code points a match of
+-- the node consumes: a minimum, and a maximum when one is
+-- statically known. The class and fragment arguments
+-- supply maximum lengths for class and fragment atoms,
+-- computed by the compiler from the resolved automata.
+-- The boolean selects the canonical stream alphabet.
+streamLenRange ::
+  Bool ->
+  (ClassExpr -> Bool -> Bool -> Maybe Int) ->
+  (FragData -> Maybe Int) ->
+  Ast ->
+  (Int, Maybe Int)
+streamLenRange canonical classMax fragMax = go
+  where
+    cap = 100000000
+    addCap a b = min cap (a + b)
+    mulCap a b
+      | a == 0 || b == 0 = 0
+      | a > cap `div` b = cap
+      | otherwise = a * b
+    go AEmpty = (0, Just 0)
+    go (AAssert _) = (0, Just 0)
+    go (ALit c ci uni) = case exactLiteral canonical (ALit c ci uni) of
+      Just seq' -> (length seq', Just (length seq'))
+      Nothing -> (1, Nothing)
+    go (AFrag fd) = (fragMinLen canonical fd, fragMax fd)
+    go (AClass expr ci uni) = (1, classMax expr ci uni)
+    go (AAny _ _) = (1, Nothing)
+    go (AGraphemeCluster _ _) = (1, Nothing)
+    go (ACapture _ _ e) = go e
+    go (AGroup e) = go e
+    go (AConcat es) =
+      foldl
+        (\(mn, mx) e ->
+           let (mn', mx') = go e
+            in (addCap mn mn', addCap <$> mx <*> mx'))
+        (0, Just 0)
+        es
+    go (AAlt []) = (0, Just 0)
+    go (AAlt es) =
+      let ranges = map go es
+       in ( minimum (map fst ranges)
+          , case traverse snd ranges of
+              Just mxs -> Just (maximum mxs)
+              Nothing -> Nothing
+          )
+    go (ARepeat e n mx _ _) =
+      let (mn, mxE) = go e
+       in ( mulCap n mn
+          , case mx of
+              Just 0 -> Just 0
+              Just m -> mulCap m <$> mxE
+              Nothing -> Nothing
+          )
+
+-- | Minimum stream code points a fragment consumes: each
+-- nonempty segment consumes at least one stream code
+-- point (a feed sequence has length at least one), and
+-- each exact position consumes the shortest alternative
+-- sequence.
+fragMinLen :: Bool -> FragData -> Int
+fragMinLen _ (FragSegments segments _ _) =
+  length [() | FragSegment starter marks <- segments, starter /= Nothing || not (null marks)]
+fragMinLen canonical (FragExact positions) =
+  sum
+    [ minimum [length (seqOf alt) | alt <- alts]
+    | alts <- positions
+    , not (null alts)
+    ]
+  where
+    seqOf c = if canonical then decomposeCp c else [c]
+
+-- | A literal (or literal alternation) occurring in every
+-- match, with bounds on the stream distance from the
+-- match start to the literal start. Returns the literals
+-- and the distance bounds, when a usable literal exists.
+-- The class argument supplies a single-code-point literal
+-- for class atoms whose singles set is a singleton with
+-- no fragment alternatives.
+requiredLiteral ::
+  Bool ->
+  (ClassExpr -> Bool -> Bool -> Maybe Int) ->
+  (FragData -> Maybe Int) ->
+  (ClassExpr -> Bool -> Bool -> Maybe [Word32]) ->
+  Ast ->
+  Maybe ([[Word32]], Int, Int)
+requiredLiteral canonical classMax fragMax classLit ast =
+  case filter sound candidates of
+    [] -> Nothing
+    cs -> Just (best cs)
+  where
+    sound (lits, _, _) = not (null lits) && all (not . null) lits
+    lenRange = streamLenRange canonical classMax fragMax
+    candidates = go ast
+    -- Candidates relative to the node start: literals,
+    -- minimum distance, maximum distance.
+    go :: Ast -> [([[Word32]], Int, Int)]
+    go (AConcat es) = concatCands (0, Just 0) es
+    go (ACapture _ _ e) = go e
+    go (AGroup e) = go e
+    go (ARepeat e n _ _ _)
+      | n >= 1 = go e
+      | otherwise = []
+    go (AAlt es) = case traverse litSetOf es of
+      Just lits
+        | not (null es) && all (all (not . null)) lits ->
+            [(concat lits, 0, 0)]
+      _ -> []
+    go e = case litSetOf e of
+      Just lits | all (not . null) lits -> [(lits, 0, 0)]
+      _ -> []
+    concatCands _ [] = []
+    concatCands (mn, mx) (e : es) =
+      let here =
+            [ (lits, mn + dmn, dmx')
+            | (lits, dmn, dmx) <- go e
+            , Just mxv <- [mx]
+            , let dmx' = mxv + dmx
+            , dmx' <= 4096
+            ]
+          (emn, emx) = lenRange e
+          rest =
+            concatCands
+              ( mn + emn
+              , (+) <$> mx <*> emx
+              )
+              es
+       in here ++ rest
+    litSetOf :: Ast -> Maybe [[Word32]]
+    litSetOf (AAlt es) = concat <$> traverse litSetOf es
+    litSetOf (ACapture _ _ e) = litSetOf e
+    litSetOf (AGroup e) = litSetOf e
+    litSetOf (AClass expr ci uni) = (: []) <$> classLit expr ci uni
+    litSetOf e = (: []) <$> exactLiteral canonical e
+    best cs =
+      foldl1
+        (\a b -> if score b > score a then b else a)
+        cs
+      where
+        score (lits, mn, mx) =
+          ( minimum (map length lits)
+          , negate (mx - mn)
+          , sum (map length lits)
+          )

@@ -44,12 +44,14 @@ import Text.Regex.Pike.Compiler.Fragment
   ( AutoStateInfo (..)
   , Automaton (..)
   , Transition (..)
+  , automatonBound
+  , automatonFirstCps
+  , automatonMaxLen
   , buildFragmentAutomaton
-  , fragBound
-  , fragmentFirstCps
   )
 import Text.Regex.Pike.Error
 import Text.Regex.Pike.Parser (parsePattern)
+import Text.Regex.Pike.Prefilter (LiteralInfo (..))
 import Text.Regex.Pike.Program
 import Text.Regex.Pike.Stream (buildStream, noNeeds, stLen)
 import Text.Regex.Pike.Transform (runToFragWith, transformPattern)
@@ -111,6 +113,7 @@ data CState = CState
   , cAliases :: !(Map.Map Label Label)
   , cParams :: !CompileParams
   , cClassInfos :: !(Map.Map (ClassExpr, Bool, Bool) ClassInfo)
+  , cFragAutos :: !(Map.Map FragData Automaton)
   }
 
 type C a = ExceptT Error (State CState) a
@@ -123,9 +126,19 @@ compileAst params ast = do
         Just prog -> anchoredFullMatch prog vtxt
         Nothing -> False
   classInfos <- resolveClasses params matcher ast
-  let classSize expr ci uni =
+  let fragAutos =
+        Map.fromList
+          [ (fd, buildFragmentAutomaton (cpCanonical params) fd)
+          | fd <- collectFrags params ast
+          ]
+      fragAutoOf fd =
+        Map.findWithDefault
+          (buildFragmentAutomaton (cpCanonical params) fd)
+          fd
+          fragAutos
+      classSize expr ci uni =
         maybe 1000000000 ciBound (Map.lookup (expr, ci, uni) classInfos)
-      fragB = fragBound (cpCanonical params)
+      fragB fd = automatonBound (fragAutoOf fd)
       estimated = astSize classSize fragB (cpCap params) ast
       tooLarge est =
         ProgramTooLarge
@@ -151,6 +164,7 @@ compileAst params ast = do
               , cAliases = Map.empty
               , cParams = params
               , cClassInfos = classInfos
+              , cFragAutos = fragAutos
               }
           build = do
             matchLabel <- emitLabeled EMatch
@@ -173,7 +187,18 @@ compileAst params ast = do
                   , progAnchored = anchoredAst ast
                   , progNullable = nullable ast
                   , progPrefixes = streamPrefixes (cpCanonical params) ast
-                  , progFirstCps = firstCps (atomFirst params classInfos) ast
+                  , progFirstCps =
+                      firstCps (atomFirst params classInfos fragAutos) ast
+                  , progLiteral =
+                      fmap
+                        (\(lits, mn, mx) -> LiteralInfo lits mn mx)
+                        ( requiredLiteral
+                            (cpCanonical params)
+                            (classMaxOf classInfos)
+                            (fragMaxOf params fragAutos)
+                            (classLitOf classInfos)
+                            ast
+                        )
                   , progLongest = cpLongest params
                   , progCanonical = cpCanonical params
                   , progNeedsGrapheme = needsGrapheme params ast
@@ -292,20 +317,78 @@ collectClasses = go
     go (AGroup e) = go e
     go _ = []
 
+-- | Fragment automata are built once per distinct
+-- fragment and shared by size estimation, first-set
+-- analysis, literal extraction, and emission: building
+-- them per use multiplied the cost of large classes.
+collectFrags :: CompileParams -> Ast -> [FragData]
+collectFrags params = go
+  where
+    go (AFrag fd) = [fd]
+    go (ALit c ci uni) =
+      [ runToFragWith
+          (cpFullFold params)
+          (cpCanonical params)
+          [c]
+          ci
+          uni
+      ]
+    go (AConcat es) = concatMap go es
+    go (AAlt es) = concatMap go es
+    go (ARepeat e _ _ _ _) = go e
+    go (ACapture _ _ e) = go e
+    go (AGroup e) = go e
+    go _ = []
+
+fragAutoLookup ::
+  CompileParams -> Map.Map FragData Automaton -> FragData -> Automaton
+fragAutoLookup params autos fd =
+  Map.findWithDefault
+    (buildFragmentAutomaton (cpCanonical params) fd)
+    fd
+    autos
+
 atomFirst ::
   CompileParams ->
   Map.Map (ClassExpr, Bool, Bool) ClassInfo ->
+  Map.Map FragData Automaton ->
   Ast ->
   Maybe [Word32]
-atomFirst params _ (AFrag fd) =
-  fragmentFirstCps (cpCanonical params) fd
-atomFirst params _ (ALit c ci uni) =
-  fragmentFirstCps
-    (cpCanonical params)
-    (runToFragWith (cpFullFold params) (cpCanonical params) [c] ci uni)
-atomFirst _ infos (AClass expr ci uni) =
+atomFirst params _ autos (AFrag fd) =
+  automatonFirstCps (fragAutoLookup params autos fd)
+atomFirst params _ autos (ALit c ci uni) =
+  automatonFirstCps
+    ( fragAutoLookup
+        params
+        autos
+        (runToFragWith (cpFullFold params) (cpCanonical params) [c] ci uni)
+    )
+atomFirst _ infos _ (AClass expr ci uni) =
   ciFirstCps =<< Map.lookup (expr, ci, uni) infos
-atomFirst _ _ _ = Nothing
+atomFirst _ _ _ _ = Nothing
+
+classMaxOf ::
+  Map.Map (ClassExpr, Bool, Bool) ClassInfo ->
+  ClassExpr ->
+  Bool ->
+  Bool ->
+  Maybe Int
+classMaxOf infos expr ci uni =
+  ciMaxLen =<< Map.lookup (expr, ci, uni) infos
+
+classLitOf ::
+  Map.Map (ClassExpr, Bool, Bool) ClassInfo ->
+  ClassExpr ->
+  Bool ->
+  Bool ->
+  Maybe [Word32]
+classLitOf infos expr ci uni =
+  ciLiteral =<< Map.lookup (expr, ci, uni) infos
+
+fragMaxOf ::
+  CompileParams -> Map.Map FragData Automaton -> FragData -> Maybe Int
+fragMaxOf params autos fd =
+  automatonMaxLen (fragAutoLookup params autos fd)
 
 -- ---------------------------------------------------------- stream needs
 
@@ -465,7 +548,7 @@ compileNode (ALit c ci uni) next = do
 compileNode (AFrag fd) next = do
   st <- get
   emitAutomaton
-    (buildFragmentAutomaton (cpCanonical (cParams st)) fd)
+    (fragAutoLookup (cParams st) (cFragAutos st) fd)
     next
 compileNode (AAny dotAll crlf) next = emitDot dotAll crlf next
 compileNode (AGraphemeCluster dotAll crlf) next =

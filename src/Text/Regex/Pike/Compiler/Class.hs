@@ -31,6 +31,7 @@ import Text.Regex.Pike.Compiler.Fragment
   ( Automaton
   , automatonBound
   , automatonFirstCps
+  , automatonMaxLen
   , buildExactAutomaton
   , buildSegmentAutomaton
   )
@@ -85,6 +86,11 @@ data ClassInfo = ClassInfo
   , -- | Fragment automaton for multi-code-point members and
     -- string alternatives.
     ciAutomaton :: !(Maybe Automaton)
+  , -- | Maximum stream length of a class match, when known.
+    ciMaxLen :: !(Maybe Int)
+  , -- | The single stream code point matched, when the
+    -- class is a singleton with no fragment alternatives.
+    ciLiteral :: !(Maybe [Word32])
   }
   deriving (Show)
 
@@ -373,7 +379,21 @@ buildClassInfo canonical fullFold ci uni ranges positiveRanges strings
             , ciFirstCps = firstCpsOf singles auto
             , ciSingles = singles
             , ciAutomaton = auto
+            , ciMaxLen = maxLenOf singles auto
+            , ciLiteral = literalOf singles auto
             }
+    maxLenOf singles auto =
+      let singlesMax = if nullRanges singles then Nothing else Just 1
+          autoMax = auto >>= automatonMaxLen
+       in case (singlesMax, autoMax) of
+            (Just a, Just b) -> Just (max a b)
+            (Just a, Nothing) -> if auto == Nothing then Just a else Nothing
+            (Nothing, Just b) -> Just b
+            (Nothing, Nothing) -> Nothing
+    literalOf singles auto = case (rangesPairs singles, auto) of
+      ([(lo, hi)], Nothing)
+        | lo == hi -> Just [lo]
+      _ -> Nothing
 
 decompNonidRanges :: Ranges
 decompNonidRanges = mkRanges [(cp, cp) | cp <- decomposeNonidentity]
