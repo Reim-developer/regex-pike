@@ -30,7 +30,7 @@ import qualified Data.Text as T
 import Data.Word (Word32)
 
 import Text.Regex.Pike.Unicode.Names (lookupName, nameOfCp)
-import Text.Regex.Pike.Unicode.Normalization (cccOf)
+import Text.Regex.Pike.Unicode.Tables.Decomposition (cccList)
 import Text.Regex.Pike.Unicode.Posix (posixClassUnicode)
 import Text.Regex.Pike.Unicode.Ranges
   ( Ranges
@@ -353,14 +353,24 @@ enumPropertyLookup matchRegex prop form = case form of
     orElse (Just x) _ = Just x
     orElse Nothing y = y
 
+-- Ranges of the code points whose canonical combining
+-- class is the given value, derived from the CCC table
+-- entries (ascending) rather than by testing every code
+-- point: the zero class is the gaps between the nonzero
+-- entries.
 cccValueRanges :: Int -> Maybe Ranges
-cccValueRanges n =
-  let matched =
-        [ (cp, cp)
-        | cp <- [0 .. maxCp]
-        , cccOf cp == fromIntegral n
-        ]
-   in if null matched then Nothing else Just (mkRanges matched)
+cccValueRanges n
+  | n < 0 = Nothing
+  | n == 0 = Just (mkRanges (gaps 0 cccList))
+  | otherwise =
+      case [(cp, cp) | (cp, v) <- cccList, v == fromIntegral n] of
+        [] -> Nothing
+        matched -> Just (mkRanges matched)
+  where
+    gaps nxt [] = [(nxt, maxCp) | nxt <= maxCp]
+    gaps nxt ((cp, _) : rest)
+      | cp > nxt = (nxt, cp - 1) : gaps (cp + 1) rest
+      | otherwise = gaps (max nxt (cp + 1)) rest
 
 ageAtMost :: T.Text -> Maybe Ranges
 ageAtMost v =

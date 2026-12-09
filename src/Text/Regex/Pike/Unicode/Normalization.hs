@@ -32,6 +32,7 @@ module Text.Regex.Pike.Unicode.Normalization
 import Data.List (sortBy)
 import Data.Ord (comparing)
 import qualified Data.Map.Strict as Map
+import qualified Data.Vector.Unboxed as VU
 import Data.Word (Word32)
 
 import Text.Regex.Pike.Unicode.Folding (fullFold)
@@ -44,14 +45,33 @@ import Text.Regex.Pike.Unicode.Tables.Decomposition
   )
 import Text.Regex.Pike.Unicode.Tables.Folding (fullFoldList)
 
-cccTable :: Map.Map Word32 Word32
-cccTable = Map.fromList cccList
+-- The CCC table as parallel unboxed vectors (code
+-- points ascending, as generated), binary-searched by
+-- 'cccOf': the lookup runs per input code point in
+-- canonical mode and per code point in CCC class
+-- resolution, where a tree lookup's pointer chasing
+-- dominated.
+cccCps :: VU.Vector Word32
+cccCps = VU.fromList (map fst cccList)
+
+cccVals :: VU.Vector Word32
+cccVals = VU.fromList (map snd cccList)
 
 -- | Canonical combining class of a code point (0 for starters).
 cccOf :: Word32 -> Word32
 cccOf cp
   | cp < 0x300 = 0
-  | otherwise = Map.findWithDefault 0 cp cccTable
+  | otherwise = search 0 (VU.length cccCps)
+  where
+    search lo hi
+      | lo >= hi = 0
+      | otherwise =
+          let mid = (lo + hi) `div` 2
+              m = VU.unsafeIndex cccCps mid
+           in case compare cp m of
+                EQ -> VU.unsafeIndex cccVals mid
+                LT -> search lo mid
+                GT -> search (mid + 1) hi
 
 decompTable :: Map.Map Word32 [Word32]
 decompTable = Map.fromList decompList
