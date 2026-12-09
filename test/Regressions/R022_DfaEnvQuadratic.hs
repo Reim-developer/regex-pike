@@ -84,11 +84,11 @@ tests =
         let stream = streamFor prog (TE.encodeUtf8 (T.replicate 10000 "x"))
             (matches, env) = runST $ do
               ws <- newVMWorkspace prog
-              let go env pos n
-                    | pos >= stLen stream = pure (n, env)
+              let go envAcc pos n
+                    | pos >= stLen stream = pure (n, envAcc)
                     | otherwise = do
                         (r, env') <-
-                          searchWithDFA ws env prog stream pos Unanchored True
+                          searchWithDFA ws envAcc prog stream pos Unanchored True
                         case r of
                           Just res -> go env' (vmrStreamCaps res !! 1) (n + 1)
                           Nothing -> pure (n, env')
@@ -106,7 +106,6 @@ tests =
   where
     allocationBound = 16777216
     compileAndFind pat = case compile pat of
-      Left e -> do
+      Left e ->
         assertFailure ("compile failed: " ++ T.unpack (errorMessage e))
-        pure False
       Right re -> pure (find re "x" /= Nothing)
