@@ -33,7 +33,7 @@ module Text.Regex.Pike.Stream
   , bytePosAt
   , charPosAt
   , isOrigBoundary
-  , atCharBoundary
+  , isCharBoundary
   , isGraphemeBoundary
   , isWordBoundaryUax
   , isSentenceBoundary
@@ -430,9 +430,9 @@ isOrigBoundary = hasFlag flagOrig
 
 -- | Whether a stream position is a character boundary: the
 -- original code points before it form a prefix of the text.
-atCharBoundary :: Stream -> Int -> Bool
-atCharBoundary = hasFlag flagChar
-{-# INLINE atCharBoundary #-}
+isCharBoundary :: Stream -> Int -> Bool
+isCharBoundary = hasFlag flagChar
+{-# INLINE isCharBoundary #-}
 
 -- | Whether a stream position is an extended grapheme
 -- cluster boundary. Always 'False' when the stream was built
