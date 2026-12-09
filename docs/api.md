@@ -671,26 +671,13 @@ throughput is in [performance.md](../performance.md).
 
 ## Verification
 
-Correctness is established against independent oracles:
-
-- Rust `regex` 1.13.2 as a differential oracle over
-  grammar-generated patterns and texts, compared on match
-  spans and all capture spans in byte and code-point offsets
-  (`test/Differential.hs`, `cabal run differential`).
-- Python `regex` with FULLCASE as the oracle for full-folding
-  caseless matching, plus exhaustive checks of every
-  CaseFolding.txt F mapping.
-- An independent reference matcher over canonical
-  decompositions for canonical-equivalence matching,
-  including span equality.
-- The official Unicode test suites: NormalizationTest,
-  GraphemeBreakTest, WordBreakTest, SentenceBreakTest.
-- QuickCheck properties for the algebraic laws of the
-  internal range algebra, span mapping, fold idempotence,
-  DFA/NFA agreement, and the step-bound invariant; parser and
-  VM fuzzing; an adversarial hostile-pattern suite asserting
-  the linear step bound.
-
-Results for each release are recorded in
-[performance.md](../performance.md) and the
-[CHANGELOG](../CHANGELOG.md).
+The test suite establishes correctness against independent
+oracles: Rust `regex` for match and capture spans, Python
+`regex` with FULLCASE for full-folding caseless matching, an
+independent reference matcher for canonical-equivalence
+matching including span equality, and the official Unicode
+test suites (NormalizationTest, GraphemeBreakTest,
+WordBreakTest, SentenceBreakTest). It also includes
+QuickCheck properties, parser and VM fuzzing, and an
+adversarial suite asserting the linear step bound. Measured
+throughput is in [performance.md](../performance.md).

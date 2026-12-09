@@ -1,5 +1,29 @@
 # Changelog
 
+## 0.3.0 — 2026-12-09
+
+- Search throughput improved across the benchmark suite:
+  required-literal prefiltering, DFA transition-cache and
+  state-accounting refinements, and a counter instruction
+  for single-atom counted repetitions. Log-search find-all
+  is within 2x of regex-tdfa on the benchmark corpus;
+  measured numbers are in performance.md.
+- Large counted repetitions such as `a{100000}` search in
+  well under a second; previously the same search took
+  about 55 seconds. Counted repetitions of a single atom
+  also compile to a constant-size program fragment instead
+  of expanding with the count.
+- Very long literal patterns (100,000 literals) compile or
+  fail with `ProgramTooLarge` promptly instead of timing
+  out in compilation.
+- Unicode CCC property classes (`\p{ccc=230}` and kin)
+  resolve promptly; previously each distinct CCC class cost
+  a full code-point-space scan at compile time.
+- Fixed: unanchored search could miss a match when the
+  DFA start state was empty at the first candidate position
+  but non-empty later, for example `\b.` on a long text
+  beginning with a space.
+
 ## 0.2.0 — 2026-12-09
 
 - UAX #21 caseless matching with full case folding

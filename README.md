@@ -7,34 +7,21 @@ class: literals, character classes including Unicode
 properties, alternation, greedy and lazy quantifiers,
 capturing and named groups, anchors, word boundaries, and
 inline flags. Backreferences and lookaround are rejected at
-compile time, by construction.
-
-## Definitions
-
-- A *pattern* is a `Text` value in the syntax specified in
-  [docs/api.md](docs/api.md#pattern-syntax). `compile` maps a
-  pattern to a `Regex` value or to an `Error` value.
-- A *match* is a span of the input text, reported in byte
-  offsets into the UTF-8 encoding of the input and in
-  code-point offsets. Spans are half-open.
-- A *capture group* is a parenthesized subpattern. Group 0
-  denotes the whole match. A group that did not participate
-  in a match has no span.
-- *Leftmost-first semantics*: among matches beginning at the
-  earliest position, the chosen match is the one a
-  backtracking engine would find first; capture groups take
-  the values of that path.
+compile time, by construction. Semantics are leftmost-first:
+among matches beginning at the earliest position, the chosen
+match is the one a backtracking engine would find first, and
+capture groups take the values of that path. Match and
+capture spans are half-open and are reported in byte offsets
+into the UTF-8 encoding of the input and in code-point
+offsets.
 
 ## Guarantee
 
 For a compiled program of $m$ instructions and a text of $n$
 code points, every search completes in $O(mn)$ time and
-$O(m)$ auxiliary space, for every pattern and every input.
-There are no pathological cases: patterns such as `(a+)+$`
-on non-matching input complete within the same bound. The
-test suite asserts a thread-step bound of $2(n+1)m$ on
-adversarial patterns, including caseless fold-expansion
-adversaries, at $n = 10^4$ and $n = 10^5$.
+$O(m)$ auxiliary space, for every pattern and every input,
+including adversarial patterns such as `(a+)+$` on
+non-matching input.
 
 Caseless matching implements UAX #21 with full case folding
 (`(?i)strasse` matches `straße`), and matching is
