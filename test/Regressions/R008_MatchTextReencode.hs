@@ -7,48 +7,59 @@
 -- encodings of the input: O(nk) work.
 --
 -- Failing behavior: findAll "[A-Za-z]+" over a 1.28 MB
--- corpus with 154,000 matches took ~13 s; the encoding
--- dominated the matching.
+-- corpus with 154,000 matches allocated one full input
+-- encoding per match.
 --
 -- Fix: the UTF-8 encoding is computed once per search and
 -- carried in the Match (matchInputBytes); slicing operates
 -- on those bytes.
 --
--- The time bound separates the two complexity classes, not
--- machine speeds: the bug measured ~13 s on this input,
--- the fix ~2 s on an unloaded machine. The bound is 6 s so
--- shared CI runners do not flake on load.
+-- The assertion is on bytes allocated during findAll, a
+-- deterministic quantity: the bug allocated the input
+-- size once per match, where the fix allocates in
+-- proportion to the matches and their texts. The bound
+-- allows 48 KiB per match plus a linear term in the
+-- input size.
 module Regressions.R008_MatchTextReencode (tests) where
 
+import Control.Exception (evaluate)
 import qualified Data.Text as T
-import Data.Time.Clock (diffUTCTime, getCurrentTime)
 import Test.Tasty (TestTree, testGroup)
-import Test.Tasty.HUnit (assertBool, assertEqual, testCase)
+import Test.Tasty.HUnit (assertBool, assertEqual, assertFailure, testCase)
 
+import AllocMeasure (allocatedDuring)
 import Text.Regex.Pike
 
 tests :: TestTree
 tests =
   testGroup
     "008 match text re-encode"
-    [ testCase "findAll with many matches is not quadratic" $ do
+    [ testCase "findAll with many matches allocates linearly" $ do
         case compile "[A-Za-z]+" of
-          Left e -> error (show e)
+          Left e -> assertFailure (show e)
           Right re -> do
             let txt = T.concat (replicate 100000 "hello world ")
-            start <- getCurrentTime
-            let total = sum [T.length (matchText m) | m <- findAll re txt]
-            end <- total `seq` getCurrentTime
-            assertEqual "" (100000 * 10) total
+                inputBytes = toInteger (T.length txt)
+            ((total, matches), allocated) <- allocatedDuring $ do
+              let ms = findAll re txt
+              total <- evaluate (sum [T.length (matchText m) | m <- ms])
+              pure (total, length ms)
+            assertEqual "total match text length" (100000 * 10) total
+            assertEqual "match count" 200000 matches
+            let bound = 49152 * toInteger matches + 16 * inputBytes
             assertBool
-              ("elapsed " ++ show (diffUTCTime end start))
-              (diffUTCTime end start < 6)
+              ( "allocated "
+                  ++ show allocated
+                  ++ " bytes, bound "
+                  ++ show bound
+              )
+              (allocated <= bound)
     , testCase "groupText slices from carried bytes" $ do
         case compile "(\\w+)@(\\w+)" of
-          Left e -> error (show e)
+          Left e -> assertFailure (show e)
           Right re -> case find re "x user@host y" of
-            Nothing -> error "expected a match"
+            Nothing -> assertFailure "expected a match"
             Just m -> do
-              assertEqual "" (Just "user") (groupText m 1)
-              assertEqual "" (Just "host") (groupText m 2)
+              assertEqual "group 1" (Just "user") (groupText m 1)
+              assertEqual "group 2" (Just "host") (groupText m 2)
     ]

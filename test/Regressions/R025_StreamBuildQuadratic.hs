@@ -6,25 +6,32 @@
 -- 100,000-character text took minutes before the VM even
 -- started, although the VM step count itself was linear.
 --
--- Failing behavior: runVM on (a+)+$ over 100,000 'a'
--- characters plus 'b' did not finish within two minutes;
--- measured times grew quadratically (n=20000 took about
--- 7 seconds for 20,002 steps).
+-- Failing behavior: stream construction for a
+-- 100,000-character text performed a list traversal per
+-- position.
 --
 -- Fix: flags are generated with vector indexing.
+--
+-- The assertions are on deterministic quantities: the
+-- indexing operations performed while constructing the
+-- boundary flags stay within a constant factor of the
+-- stream length (vector reads are O(1) per position,
+-- where list indexing traversed the list per position),
+-- and the VM step count stays within the linear bound
+-- $2(n+1)m$.
 module Regressions.R025_StreamBuildQuadratic (tests) where
 
 import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
-import System.CPUTime (getCPUTime)
 import Test.Tasty (TestTree, testGroup)
-import Test.Tasty.HUnit (assertBool, assertEqual, testCase)
+import Test.Tasty.HUnit (assertBool, assertEqual, assertFailure, testCase)
 
 import Text.Regex.Pike
 import Text.Regex.Pike.Internal
   ( SearchMode (..)
   , Stream (..)
   , compileProgram
+  , programConfigCount
   , runVMCounted
   , streamFor
   )
@@ -33,21 +40,29 @@ tests :: TestTree
 tests =
   testGroup
     "025 stream build"
-    [ testCase "100k search completes promptly" $ do
+    [ testCase "100k search builds the stream in linear work" $ do
         prog <- case compileProgram defaultOptions "(a+)+$" of
-          Left e -> do
-            assertBool (T.unpack (errorMessage e)) False
-            error "unreachable"
+          Left e -> assertFailure (T.unpack (errorMessage e)) >> error "unreachable"
           Right p -> pure p
-        let txt = T.replicate 100000 "a" <> "b"
+        let txt = T.replicate 100000 "\233" <> "b"
             stream = streamFor prog (TE.encodeUtf8 txt)
-        t0 <- getCPUTime
-        let (res, steps) =
+            (res, steps) =
               runVMCounted prog stream 0 (stLen stream) Unanchored False
-        t1 <- steps `seq` getCPUTime
-        let cpuMs = (t1 - t0) `div` 1000000000
+            workBound = 16 * (stLen stream + 1)
+            stepBound = 2 * (stLen stream + 1) * programConfigCount prog
         assertEqual "no match" Nothing res
         assertBool
-          ("search took " ++ show cpuMs ++ "ms of CPU")
-          (cpuMs < 5000)
+          ( "stream build work "
+              ++ show (stBuildWork stream)
+              ++ " exceeds bound "
+              ++ show workBound
+          )
+          (stBuildWork stream <= workBound)
+        assertBool
+          ( "VM steps "
+              ++ show steps
+              ++ " exceed bound "
+              ++ show stepBound
+          )
+          (steps <= stepBound)
     ]

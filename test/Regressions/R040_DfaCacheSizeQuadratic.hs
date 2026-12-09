@@ -8,8 +8,8 @@
 -- construction was bounded.
 --
 -- Failing behavior: find for a{100000} over 100000 a's
--- took about 55 seconds while the DFA built one bounded
--- counter transition per count.
+-- built one bounded counter transition per count while
+-- every cache miss rescanned the cache.
 --
 -- Fix: maintain the forward and reverse transition-cache
 -- cardinalities in DFAEnv and update each counter only
@@ -20,37 +20,70 @@
 -- empty-configuration observation in the forward cache
 -- entry, and stopped the reverse run at an empty
 -- reverse state.
+--
+-- The assertion is on cache entries examined by size
+-- queries, a deterministic quantity: a maintained
+-- cardinality examines one entry per miss, so examined
+-- entries stay within twice the transition count, where
+-- traversal examined the whole cache per miss.
 module Regressions.R040_DfaCacheSizeQuadratic (tests) where
 
+import Control.Monad.ST (runST)
 import qualified Data.Text as T
-import System.CPUTime (getCPUTime)
+import qualified Data.Text.Encoding as TE
 import Test.Tasty (TestTree, testGroup)
-import Test.Tasty.HUnit (assertBool, assertEqual, testCase)
+import Test.Tasty.HUnit (assertBool, assertEqual, assertFailure, testCase)
 
 import Text.Regex.Pike
+import Text.Regex.Pike.Internal
+  ( SearchMode (..)
+  , VMResult (..)
+  , compileProgram
+  , dfaCacheWork
+  , dfaFwdTransitionCount
+  , dfaRevTransitionCount
+  , mkDFAEnv
+  , newVMWorkspace
+  , searchWithDFA
+  , streamFor
+  )
 
 tests :: TestTree
 tests =
   testGroup
     "040 DFA cache size quadratic"
     [ testCase "a{100000} find does not rescan the DFA cache" $ do
-        case compile "a{100000}" of
-          Left e -> error (T.unpack (errorMessage e))
-          Right re -> do
-            let txt = T.replicate 100000 "a"
-            t0 <- getCPUTime
-            let result = matchSpan <$> find re txt
-            t1 <- result `seq` getCPUTime
-            assertEqual "" (Just (Span 0 100000)) result
-            assertBool
-              ("cpu seconds " ++ show (fromIntegral (t1 - t0) / 1.0e12 :: Double))
-              (t1 - t0 < 1500000000000)
+        prog <- case compileProgram defaultOptions "a{100000}" of
+          Left e -> assertFailure (T.unpack (errorMessage e)) >> error "unreachable"
+          Right p -> pure p
+        let txt = T.replicate 100000 "a"
+            stream = streamFor prog (TE.encodeUtf8 txt)
+            (result, env) = runST $ do
+              ws <- newVMWorkspace prog
+              searchWithDFA ws (mkDFAEnv prog) prog stream 0 Unanchored False
+            transitions =
+              dfaFwdTransitionCount env + dfaRevTransitionCount env
+            bound = 2 * transitions + 1024
+        assertEqual
+          "match span"
+          (Just [0, 100000])
+          (vmrStreamCaps <$> result)
+        assertBool
+          ("transitions built " ++ show transitions ++ " below 90000")
+          (transitions >= 90000)
+        assertBool
+          ( "cache entries examined "
+              ++ show (dfaCacheWork env)
+              ++ " exceed bound "
+              ++ show bound
+          )
+          (dfaCacheWork env <= bound)
     , testCase "reverse run stops at an empty reverse state" $ do
         case compile "ab" of
-          Left e -> error (T.unpack (errorMessage e))
+          Left e -> assertFailure (T.unpack (errorMessage e))
           Right re ->
             assertEqual
-              ""
+              "match span"
               (Just (Span 99998 100000))
               (matchSpan <$> find re (T.replicate 99998 "x" <> "ab"))
     ]

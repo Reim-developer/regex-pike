@@ -96,6 +96,7 @@ test-suite regex-pike-test
   type:            exitcode-stdio-1.0
   main-is:         Main.hs
   other-modules:
+    AllocMeasure
     Fuzz
     Gen
     Hostile
