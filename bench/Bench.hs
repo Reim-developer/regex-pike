@@ -64,6 +64,16 @@ pikeChecksum ms =
       , Just s <- V.toList (P.matchGroups m)
       ]
 
+-- | Twenty patterns with distinct CCC classes.
+cccPatterns :: [T.Text]
+cccPatterns =
+  [ "\\p{ccc=" <> T.pack (show n) <> "}"
+  | n <-
+      [ 230, 220, 202, 216, 232, 240, 233, 234, 222, 228
+      , 1, 7, 9, 10, 27, 35, 36, 84, 91, 103
+      ]
+  ]
+
 compilePike :: T.Text -> P.Regex
 compilePike pat = case P.compile pat of
   Left e -> error (T.unpack (P.errorMessage e))
@@ -135,6 +145,10 @@ main =
         , bench "complement class" (whnf compileChecksum "[^a]")
         , bench "folded complement class" (whnf compileChecksum "(?i)[^a]")
         , bench "caseless literal" (whnf compileChecksum "(?i)strasse")
+        , bench "CCC class" (whnf compileChecksum "\\p{ccc=230}")
+        , bench
+            "twenty CCC classes"
+            (nf (sum . map compileChecksum) cccPatterns)
         ]
     ]
   where

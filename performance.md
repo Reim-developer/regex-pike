@@ -122,10 +122,12 @@ options (canonical equivalence and full case folding on).
 | `(?i)[^a]` | 65.5 ms |
 | `\p{L}+` | 417 ms |
 | `[^a]` | 266 ms |
+| `\p{ccc=230}` | 415 µs |
+| twenty `\p{ccc=N}` classes | 3.88 ms |
 
 Unicode and complement classes compile to segment
 automata with tens of thousands of instructions under
 canonical equivalence (each decomposable member needs
-segment matching), which is the cost the last two rows
-measure. With `optCanonicalEquivalence = False` the same
+segment matching), which is the cost the `\p{L}+` and
+`[^a]` rows measure. With `optCanonicalEquivalence = False` the same
 classes compile in under a millisecond.
