@@ -144,6 +144,7 @@ test-suite regex-pike-test
     Regressions.R044_LiteralScanQuadratic
     Regressions.R045_FirstSetDuplicates
     Regressions.R046_CounterIntervalStates
+    Regressions.R047_DfaEmptyStartState
   hs-source-dirs:  test
   build-depends:
     base,

@@ -749,22 +749,29 @@ fwdRun st startPos mode = do
       | otherwise = do
           (configs, matched, _) <- fwdStateById sid
           if null configs && not matched
-            then do
-              env <- get
-              case nextCandidate (envProg env) pos of
-                Nothing -> pure (Just endSoFar)
-                Just cand -> do
-                  let bits = ctxBitsAt (envBitMask env) st candidate cand
-                  msid <- startStateFor candidate bits cand
-                  case msid of
-                    Nothing -> pure Nothing
-                    Just sid' -> go candidate sid' cand endSoFar
+            then case mode of
+              Prefiltered {} -> do
+                env <- get
+                case nextCandidate (envProg env) pos of
+                  Nothing -> pure (Just endSoFar)
+                  Just cand -> do
+                    let bits = ctxBitsAt (envBitMask env) st candidate cand
+                    msid <- startStateFor candidate bits cand
+                    case msid of
+                      Nothing -> pure Nothing
+                      Just sid' -> go candidate sid' cand endSoFar
+              -- An empty state in unanchored mode only means
+              -- no thread can start under this position's
+              -- assertion context; stepping lets computeFwd
+              -- inject the start thread at the next position,
+              -- whose context may admit it.
+              _ -> step candidate sid pos endSoFar
             else step candidate sid pos endSoFar
     -- With no live threads and no match yet, positions
-    -- before the next candidate cannot change the state:
-    -- consuming from the empty state stays empty and
-    -- start injection happens only at candidates. Jump
-    -- straight to the next candidate.
+    -- before the next candidate cannot change the state
+    -- in prefiltered mode: consuming from the empty state
+    -- stays empty and start injection happens only at
+    -- candidates. Jump straight to the next candidate.
     nextCandidate prog pos = case mode of
       Prefiltered firstSet prefixes lit ->
         findCandidate
