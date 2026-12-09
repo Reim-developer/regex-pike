@@ -61,6 +61,7 @@ module Text.Regex.Pike.Internal
   , rangesToList
   , Pipeline (..)
   , cccOf
+  , cccValueRanges
   , decomposeCp
   , pipelineCp
   , normalizeNFD
@@ -134,6 +135,7 @@ import Text.Regex.Pike.Unicode.Segmentation
   , wordBoundaries
   )
 import Text.Regex.Pike.Unicode.Normalization (Segment (..), segmentsOf)
+import Text.Regex.Pike.Unicode.Properties (cccValueRanges)
 import Text.Regex.Pike.Unicode.Ranges
   ( Ranges
   , complementRanges

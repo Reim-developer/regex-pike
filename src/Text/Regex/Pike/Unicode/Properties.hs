@@ -21,6 +21,7 @@ module Text.Regex.Pike.Unicode.Properties
   , propertySpecKnown
   , propertyRegexValues
   , looseNormalize
+  , cccValueRanges
   ) where
 
 import Data.Char (toLower)

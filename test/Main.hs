@@ -10,7 +10,12 @@ import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
 import qualified Data.Vector as V
 import Test.QuickCheck (Gen, chooseInt, elements, forAll, vectorOf)
-import Test.Tasty (TestTree, defaultMain, testGroup)
+import Test.Tasty (TestTree, testGroup)
+import Test.Tasty.Bench (BaselinePath (..), benchIngredients)
+import Test.Tasty.Options (lookupOption, setOption)
+import Test.Tasty.Runners (parseOptions, tryIngredients)
+import Test.Tasty.Runners (NumThreads (..))
+import System.Exit (exitFailure, exitSuccess)
 import Test.Tasty.HUnit (assertBool, assertEqual, assertFailure, testCase)
 import Test.Tasty.QuickCheck (testProperty)
 
@@ -74,9 +79,21 @@ import Text.Regex.Pike.Internal
   )
 
 main :: IO ()
-main =
-  defaultMain
-    ( testGroup
+main = do
+  opts <- parseOptions benchIngredients tree
+  let opts' = setOption (NumThreads 1) opts
+      opts'' = case lookupOption opts' :: Maybe BaselinePath of
+        Nothing ->
+          setOption
+            (Just (BaselinePath "test/perf-baseline.csv"))
+            opts'
+        Just _ -> opts'
+  case tryIngredients benchIngredients opts'' tree of
+    Nothing -> exitFailure
+    Just act -> act >>= \ok -> if ok then exitSuccess else exitFailure
+  where
+    tree =
+      testGroup
         "regex-pike"
         [ semanticsTests
         , classTests
@@ -94,7 +111,6 @@ main =
         , syntaxAuditTests
         , regressionTests
         ]
-    )
 
 mustCompile :: T.Text -> IO Regex
 mustCompile pat = case compile pat of

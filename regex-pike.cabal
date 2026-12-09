@@ -156,11 +156,13 @@ test-suite regex-pike-test
     QuickCheck >= 2.14 && < 2.16,
     regex-pike,
     tasty >= 1.4 && < 1.6,
+    tasty-bench >= 0.3 && < 0.4,
     tasty-hunit >= 0.10 && < 0.11,
     tasty-quickcheck >= 0.10 && < 0.12,
     text,
     time >= 1.12 && < 1.15,
     vector
+  ghc-options: -with-rtsopts=-T
   default-language: Haskell2010
   default-extensions: OverloadedStrings
 executable differential
