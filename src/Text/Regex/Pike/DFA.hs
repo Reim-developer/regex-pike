@@ -86,17 +86,20 @@ data DFAEnv = DFAEnv
     envAsciiClass :: !(VU.Vector Int)
   , envPreds :: !(V.Vector [(Int, Maybe AssertKind)])
   , envConsumingByTarget :: !(Map.Map Int [Int])
+  , envCounterExits :: !(Map.Map Int [Int])
   , envLive :: !IntSet.IntSet
   , envBitMask :: !Int
-  , envFwdStates :: !(Map.Map (Int, Int) [((FwdState), StateId)])
+  , envFwdStates :: !(IntMap.IntMap [(FwdState, StateId)])
   , envFwdCount :: !Int
   , envFwdById :: !(IntMap.IntMap ([FwdConfig], Bool, Bool))
-  , envFwdCache :: !(IntMap.IntMap (StateId, Bool, Bool, Bool))
+  , envFwdCache :: !(IntMap.IntMap (StateId, Bool, Bool, Bool, Bool))
+  , envFwdCacheSize :: !Int
   , envFwdStart :: !(IntMap.IntMap StateId)
-  , envRevStates :: !(Map.Map (Int, Int) [(RevState, StateId)])
+  , envRevStates :: !(IntMap.IntMap [(RevState, StateId)])
   , envRevCount :: !Int
   , envRevById :: !(IntMap.IntMap RevState)
-  , envRevCache :: !(IntMap.IntMap (StateId, Bool))
+  , envRevCache :: !(IntMap.IntMap (StateId, Bool, Bool))
+  , envRevCacheSize :: !Int
   , envRevStart :: !(IntMap.IntMap StateId)
   , envWork :: !Int
   }
@@ -124,17 +127,20 @@ mkDFAEnv prog =
         VU.generate 128 (classIndexOf points . fromIntegral)
     , envPreds = preds
     , envConsumingByTarget = consumingByTarget prog
-    , envLive = livePcs prog preds (consumingByTarget prog)
+    , envCounterExits = cexits
+    , envLive = livePcs prog preds (consumingByTarget prog) cexits
     , envBitMask = observableBits prog
-    , envFwdStates = Map.empty
+    , envFwdStates = IntMap.empty
     , envFwdCount = 0
     , envFwdById = IntMap.empty
     , envFwdCache = IntMap.empty
+    , envFwdCacheSize = 0
     , envFwdStart = IntMap.empty
-    , envRevStates = Map.empty
+    , envRevStates = IntMap.empty
     , envRevCount = 0
     , envRevById = IntMap.empty
     , envRevCache = IntMap.empty
+    , envRevCacheSize = 0
     , envRevStart = IntMap.empty
     , envWork = 0
     }
@@ -146,6 +152,21 @@ mkDFAEnv prog =
         | i <- [0 .. VU.length points - 2]
         ]
     preds = epsilonPreds prog
+    cexits = counterExitsOf prog
+
+-- Counter pcs grouped by the pc their exit reaches
+-- (the instruction after the counter), so reverse
+-- closure and liveness can find the counters whose
+-- continuation is present without rescanning the
+-- program on every transition.
+counterExitsOf :: Program -> Map.Map Int [Int]
+counterExitsOf prog =
+  Map.fromListWith
+    (++)
+    [ (pc + 1, [pc])
+    | pc <- [0 .. programSize prog - 1]
+    , Just _ <- [counterInfoAt prog pc]
+    ]
 
 partitionPoints :: Program -> [Int]
 partitionPoints prog =
@@ -565,32 +586,34 @@ transitionKey env (StateId sid) classIdx bits =
   (sid * VU.length (envReps env) + classIdx) * 131072 + bits
 
 -- The cache value carries the target state's match
--- observations (match pc present, matched ever, can extend)
--- so a run step needs one lookup, not two.
+-- observations (match pc present, matched ever, can
+-- extend, configuration set empty) so a run step needs
+-- one lookup, not two. Cache cardinalities are tracked
+-- in the environment: IntMap.size traverses the whole
+-- cache, which made building many transitions quadratic.
 fwdTransition ::
-  StateId -> Int -> Int -> State DFAEnv (Maybe (StateId, Bool, Bool, Bool))
+  StateId ->
+  Int ->
+  Int ->
+  State DFAEnv (Maybe (StateId, Bool, Bool, Bool, Bool))
 fwdTransition sid classIdx bits = do
   env <- get
   let key = transitionKey env sid classIdx bits
   case IntMap.lookup key (envFwdCache env) of
     Just target -> pure (Just target)
     Nothing
-      | IntMap.size (envFwdCache env) >= maxTransitions -> pure Nothing
+      | envFwdCacheSize env >= maxTransitions -> pure Nothing
       | envWork env >= maxWork -> pure Nothing
       | otherwise -> do
           (configs, matched, _) <- fwdStateById sid
           let targetState =
                 computeFwd (envProg env) env (configs, matched) classIdx bits
-          modify'
-            ( \e ->
-                e
-                  { envWork =
-                      envWork e + length configs + length (fst targetState)
-                  }
-            )
+              work = length configs + length (fst targetState)
           targetId <- fwdStateId targetState
           case targetId of
-            Nothing -> pure Nothing
+            Nothing -> do
+              modify' (\e -> e {envWork = envWork e + work})
+              pure Nothing
             Just tid -> do
               (tconfigs, tmatched, tcanExtend) <- fwdStateById tid
               let entry =
@@ -600,20 +623,25 @@ fwdTransition sid classIdx bits = do
                         tconfigs
                     , tmatched
                     , tcanExtend
+                    , null tconfigs
                     )
               modify'
                 ( \e ->
                     e
-                      { envFwdCache =
+                      { envWork = envWork e + work
+                      , envFwdCache =
                           IntMap.insert key entry (envFwdCache e)
+                      , envFwdCacheSize = envFwdCacheSize e + 1
                       }
                 )
               pure (Just entry)
 
--- States are keyed by (size, hash) buckets: comparing
--- pc lists or sets lexicographically on every lookup
--- dominates search time for programs whose DFA states
--- hold thousands of pcs.
+-- States are keyed by hash buckets: comparing pc lists
+-- or sets lexicographically on every lookup dominates
+-- search time for programs whose DFA states hold
+-- thousands of pcs. The bucket map is an IntMap keyed
+-- by the hash itself; bucket members are distinguished
+-- by full state equality.
 hashConfigs :: [FwdConfig] -> Int
 hashConfigs =
   foldl'
@@ -622,14 +650,15 @@ hashConfigs =
     )
     1469598103934665603
 
-fwdKey :: FwdState -> (Int, Int)
+fwdKey :: FwdState -> Int
 fwdKey (configs, matched) =
-  (length configs, hashConfigs configs `xor` if matched then 1 else 0)
+  (hashConfigs configs * 31 + length configs)
+    `xor` if matched then 1 else 0
 
 fwdStateId :: FwdState -> State DFAEnv (Maybe StateId)
 fwdStateId state@(configs, matched) = do
   env <- get
-  case Map.lookup (fwdKey state) (envFwdStates env) >>= lookup state of
+  case IntMap.lookup (fwdKey state) (envFwdStates env) >>= lookup state of
     Just i -> pure (Just i)
     Nothing
       | envFwdCount env >= maxStates -> pure Nothing
@@ -649,7 +678,7 @@ fwdStateId state@(configs, matched) = do
             ( \e ->
                 e
                   { envFwdStates =
-                      Map.insertWith (++) (fwdKey state) [(state, i)] (envFwdStates e)
+                      IntMap.insertWith (++) (fwdKey state) [(state, i)] (envFwdStates e)
                   , envFwdCount = envFwdCount e + 1
                   , envFwdById =
                       IntMap.insert
@@ -709,12 +738,12 @@ fwdRun st startPos mode = do
   case startId of
     Nothing -> pure Nothing
     Just sid0 -> do
-      (configs0, _, _) <- fwdStateById sid0
+      (configs0, matched0, _) <- fwdStateById sid0
       let end0 =
             if any (\(pc, _, _) -> pc == progMatchPc prog) configs0
               then Just startPos
               else Nothing
-      go candidate sid0 startPos end0
+      go candidate sid0 startPos end0 (null configs0) matched0
   where
     -- The initial closure depends only on the context
     -- bits; caching its state id keeps repeated searches
@@ -744,29 +773,28 @@ fwdRun st startPos mode = do
                 (\e -> e {envFwdStart = IntMap.insert bits i (envFwdStart e)})
             Nothing -> pure ()
           pure mid
-    go candidate sid pos endSoFar
+    go candidate sid pos endSoFar stateNull stateMatched
       | pos >= stLen st = pure (Just endSoFar)
-      | otherwise = do
-          (configs, matched, _) <- fwdStateById sid
-          if null configs && not matched
-            then case mode of
-              Prefiltered {} -> do
-                env <- get
-                case nextCandidate (envProg env) pos of
-                  Nothing -> pure (Just endSoFar)
-                  Just cand -> do
-                    let bits = ctxBitsAt (envBitMask env) st candidate cand
-                    msid <- startStateFor candidate bits cand
-                    case msid of
-                      Nothing -> pure Nothing
-                      Just sid' -> go candidate sid' cand endSoFar
-              -- An empty state in unanchored mode only means
-              -- no thread can start under this position's
-              -- assertion context; stepping lets computeFwd
-              -- inject the start thread at the next position,
-              -- whose context may admit it.
-              _ -> step candidate sid pos endSoFar
-            else step candidate sid pos endSoFar
+      | stateNull && not stateMatched = case mode of
+          Prefiltered {} -> do
+            env <- get
+            case nextCandidate (envProg env) pos of
+              Nothing -> pure (Just endSoFar)
+              Just cand -> do
+                let bits = ctxBitsAt (envBitMask env) st candidate cand
+                msid <- startStateFor candidate bits cand
+                case msid of
+                  Nothing -> pure Nothing
+                  Just sid' -> do
+                    (configs', matched', _) <- fwdStateById sid'
+                    go candidate sid' cand endSoFar (null configs') matched'
+          -- An empty state in unanchored mode only means
+          -- no thread can start under this position's
+          -- assertion context; stepping lets computeFwd
+          -- inject the start thread at the next position,
+          -- whose context may admit it.
+          _ -> step candidate sid pos endSoFar
+      | otherwise = step candidate sid pos endSoFar
     -- With no live threads and no match yet, positions
     -- before the next candidate cannot change the state
     -- in prefiltered mode: consuming from the empty state
@@ -790,7 +818,7 @@ fwdRun st startPos mode = do
       target <- fwdTransition sid classIdx bits
       case target of
         Nothing -> pure Nothing
-        Just (tid, hasMatch, matched', canExtend) -> do
+        Just (tid, hasMatch, matched', canExtend, nullConfigs) -> do
           let end' =
                 if hasMatch
                   then Just (pos + 1)
@@ -800,7 +828,7 @@ fwdRun st startPos mode = do
           -- consuming pc remains to extend it.
           if matched' && not canExtend
             then pure (Just end')
-            else go candidate tid (pos + 1) end'
+            else go candidate tid (pos + 1) end' nullConfigs matched'
     streamCpOrZero pos = case streamCpAt st pos of
       Just cp -> cp
       Nothing -> 0
@@ -822,26 +850,35 @@ revStateSize :: RevState -> Int
 revStateSize (normal, intervals) =
   IntSet.size normal + Map.size intervals
 
-revKey :: RevState -> (Int, Int)
-revKey (normal, intervals) =
-  ( revStateSize (normal, intervals)
-  , Map.foldlWithKey'
-      ( \h pc (lo, hi) ->
-          ((h * 1099511628211) `xor` pc) * 31 `xor` (lo * 131 + hi)
-      )
-      ( IntSet.foldl'
-          (\h pc -> (h * 1099511628211) `xor` pc)
-          1469598103934665603
-          normal
-      )
-      intervals
-  )
+revStateEmpty :: RevState -> Bool
+revStateEmpty (normal, intervals) =
+  IntSet.null normal && Map.null intervals
+
+revKey :: RevState -> Int
+revKey state@(normal, intervals) =
+  Map.foldlWithKey'
+    ( \h pc (lo, hi) ->
+        ((h * 1099511628211) `xor` pc) * 31 `xor` (lo * 131 + hi)
+    )
+    ( IntSet.foldl'
+        (\h pc -> (h * 1099511628211) `xor` pc)
+        1469598103934665603
+        normal
+    )
+    intervals
+    * 31
+    + revStateSize state
 
 data RevItem = RevPlain !Int | RevCounterEntry !Int
 
 reverseClosure ::
-  Program -> V.Vector [(Int, Maybe AssertKind)] -> AssertCtx -> RevState -> RevState
-reverseClosure prog preds ctx (normal0, intervals0) =
+  Program ->
+  V.Vector [(Int, Maybe AssertKind)] ->
+  Map.Map Int [Int] ->
+  AssertCtx ->
+  RevState ->
+  RevState
+reverseClosure prog preds counterExits ctx (normal0, intervals0) =
   go initial normal0 intervals0
   where
     initial =
@@ -850,13 +887,6 @@ reverseClosure prog preds ctx (normal0, intervals0) =
            | (pc, (lo, _)) <- Map.toList intervals0
            , lo == 0
            ]
-    counterExits =
-      Map.fromListWith
-        (++)
-        [ (pc + 1, [pc])
-        | pc <- [0 .. programSize prog - 1]
-        , Just _ <- [counterInfoAt prog pc]
-        ]
     go [] normal intervals = (normal, intervals)
     go (item : rest) normal intervals =
       let pc = case item of
@@ -912,38 +942,44 @@ reverseClosure prog preds ctx (normal0, intervals0) =
           , Map.insert pc (a, b) intervals
           )
 
--- The cache value carries whether the target state has
--- pc 0 present, the only observation a reverse step makes.
+-- The cache value carries the observations a reverse
+-- step makes: whether the target state has pc 0 present
+-- and whether it is empty. An empty reverse state stays
+-- empty under every further reverse step (no present pc
+-- has predecessors to seed), so the reverse run stops
+-- as soon as it reaches one.
 revTransition ::
-  StateId -> Int -> Int -> State DFAEnv (Maybe (StateId, Bool))
+  StateId -> Int -> Int -> State DFAEnv (Maybe (StateId, Bool, Bool))
 revTransition sid classIdx bits = do
   env <- get
   let key = transitionKey env sid classIdx bits
   case IntMap.lookup key (envRevCache env) of
     Just target -> pure (Just target)
     Nothing
-      | IntMap.size (envRevCache env) >= maxTransitions -> pure Nothing
+      | envRevCacheSize env >= maxTransitions -> pure Nothing
       | envWork env >= maxWork -> pure Nothing
       | otherwise -> do
           state <- revStateById sid
           let targetState = computeRev env state classIdx bits
-          modify'
-            ( \e ->
-                e
-                  { envWork =
-                      envWork e + revStateSize state + revStateSize targetState
-                  }
-            )
+              work = revStateSize state + revStateSize targetState
           targetId <- revStateId targetState
           case targetId of
-            Nothing -> pure Nothing
+            Nothing -> do
+              modify' (\e -> e {envWork = envWork e + work})
+              pure Nothing
             Just tid -> do
-              let entry = (tid, revEntryPresent targetState 0)
+              let entry =
+                    ( tid
+                    , revEntryPresent targetState 0
+                    , revStateEmpty targetState
+                    )
               modify'
                 ( \e ->
                     e
-                      { envRevCache =
+                      { envWork = envWork e + work
+                      , envRevCache =
                           IntMap.insert key entry (envRevCache e)
+                      , envRevCacheSize = envRevCacheSize e + 1
                       }
                 )
               pure (Just entry)
@@ -951,7 +987,7 @@ revTransition sid classIdx bits = do
 revStateId :: RevState -> State DFAEnv (Maybe StateId)
 revStateId state = do
   env <- get
-  case Map.lookup (revKey state) (envRevStates env) >>= lookup state of
+  case IntMap.lookup (revKey state) (envRevStates env) >>= lookup state of
     Just i -> pure (Just i)
     Nothing
       | envRevCount env >= maxStates -> pure Nothing
@@ -961,7 +997,7 @@ revStateId state = do
             ( \e ->
                 e
                   { envRevStates =
-                      Map.insertWith (++) (revKey state) [(state, i)] (envRevStates e)
+                      IntMap.insertWith (++) (revKey state) [(state, i)] (envRevStates e)
                   , envRevCount = envRevCount e + 1
                   , envRevById =
                       IntMap.insert (envRevCount env) state (envRevById e)
@@ -983,18 +1019,13 @@ livePcs ::
   Program ->
   V.Vector [(Int, Maybe AssertKind)] ->
   Map.Map Int [Int] ->
+  Map.Map Int [Int] ->
   IntSet.IntSet
-livePcs prog preds byTarget = go [progMatchPc prog] (IntSet.singleton (progMatchPc prog))
+livePcs prog preds byTarget counterExits =
+  go [progMatchPc prog] (IntSet.singleton (progMatchPc prog))
   where
     -- Counter exits reach the continuation, so a counter
     -- pc is live when its continuation is.
-    counterExits =
-      Map.fromListWith
-        (++)
-        [ (pc + 1, [pc])
-        | pc <- [0 .. programSize prog - 1]
-        , Just _ <- [counterInfoAt prog pc]
-        ]
     go [] acc = acc
     go (pc : rest) acc =
       let new =
@@ -1068,7 +1099,7 @@ computeRev env (normalNext, intervalsNext) classIdx bits =
             , if hi >= cntMin info then cntMin info else hi - 1
             )
         | otherwise = (max 0 (lo - 1), min (hi - 1) (cntMax info - 1))
-   in reverseClosure prog (envPreds env) ctx (seeds, counterSeeds)
+   in reverseClosure prog (envPreds env) (envCounterExits env) ctx (seeds, counterSeeds)
 
 -- Reverse run: the leftmost start reaching the match end.
 revRun ::
@@ -1088,6 +1119,7 @@ revRun st startPos end mode = do
             reverseClosure
               prog
               (envPreds env)
+              (envCounterExits env)
               (ctxFromBits bitsEnd)
               (IntSet.singleton (progMatchPc prog), Map.empty)
       mid <- revStateId fresh
@@ -1100,15 +1132,15 @@ revRun st startPos end mode = do
     Nothing -> pure Nothing
     Just rid0 -> do
       r0 <- revStateById rid0
-      go candidate rid0 end (revEntryPresent r0 0) Nothing
+      go candidate rid0 end (revEntryPresent r0 0) (revStateEmpty r0) Nothing
   where
-    go candidate rid pos hasZero best = do
+    go candidate rid pos hasZero stateEmpty best = do
       env <- get
       let best' =
             if candidate pos && hasZero
               then Just pos
               else best
-      if pos <= startPos
+      if pos <= startPos || stateEmpty
         then pure best'
         else do
           let classIdx = classOf env (streamCpOrZero (pos - 1))
@@ -1116,7 +1148,8 @@ revRun st startPos end mode = do
           target <- revTransition rid classIdx bits
           case target of
             Nothing -> pure Nothing
-            Just (tid, hasZero') -> go candidate tid (pos - 1) hasZero' best'
+            Just (tid, hasZero', empty') ->
+              go candidate tid (pos - 1) hasZero' empty' best'
     streamCpOrZero pos = case streamCpAt st pos of
       Just cp -> cp
       Nothing -> 0
