@@ -652,21 +652,13 @@ in [Pattern syntax](#pattern-syntax).
 
 Unicode version 16.0.0. Property, folding, decomposition, and
 segmentation tables are generated from the Unicode Character
-Database by `scripts/gen_unicode.py` and checked in; Hackage
-builds do not run the generator. Regeneration:
-
-```
-python3 scripts/fetch_ucd.py
-python3 scripts/gen_unicode.py
-```
+Database and checked in.
 
 ## Complexity
 
 Matching is $O(mn)$ time and $O(m)$ space in the worst case,
 including patterns such as `(a+)+$` on non-matching input.
-The test suite asserts a thread-step bound of $2(n+1)m$ on
-adversarial patterns at $n = 10^4$ and $n = 10^5$, including
-fold-expansion adversaries in caseless mode. Measured
+Measured
 throughput is in [performance.md](../performance.md).
 
 ## Verification
