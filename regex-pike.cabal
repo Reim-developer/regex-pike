@@ -1,6 +1,6 @@
 cabal-version:      3.0
 name:               regex-pike
-version:            0.2.0
+version:            0.3.0
 synopsis:           Linear-time regular expressions (Pike VM) with leftmost-first semantics
 description:
   A pure-Haskell regular expression engine with a linear-time
