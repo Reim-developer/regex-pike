@@ -47,6 +47,7 @@ module Text.Regex.Pike.Stream
 
 import Data.Bits ((.&.), (.|.))
 import qualified Data.ByteString as BS
+import qualified Data.ByteString.Unsafe as BSU
 import Data.List (sortBy)
 import Data.Ord (comparing)
 import qualified Data.Vector as V
@@ -134,32 +135,35 @@ buildStream canonical needs bytes
 buildStreamAscii :: Needs -> BS.ByteString -> Stream
 buildStreamAscii needs bytes =
   let n = BS.length bytes
-      origCps = map fromIntegral (BS.unpack bytes)
-      uaxVec bs =
-        VU.fromList (map (\b -> if b then (1 :: Word8) else 0) bs)
+      cpsVec =
+        VU.generate n (\i -> fromIntegral (BSU.unsafeIndex bytes i))
+      origCps = VU.toList cpsVec
+      boolVec bs = VU.fromList bs
       graphemeVec =
         if needGrapheme needs
-          then uaxVec (graphemeBoundaries origCps)
-          else VU.replicate (n + 1) 0
+          then boolVec (graphemeBoundaries origCps)
+          else VU.replicate (n + 1) False
       wordVec =
         if needWord needs
-          then uaxVec (wordBoundaries origCps)
-          else VU.replicate (n + 1) 0
+          then boolVec (wordBoundaries origCps)
+          else VU.replicate (n + 1) False
       sentenceVec =
         if needSentence needs
-          then uaxVec (sentenceBoundaries origCps)
-          else VU.replicate (n + 1) 0
+          then boolVec (sentenceBoundaries origCps)
+          else VU.replicate (n + 1) False
       base = flagOrig .|. flagChar .|. flagCanonical .|. flagUnit
-      flags =
-        VU.generate (n + 1) $ \pos ->
-          base
-            .|. (if VU.unsafeIndex graphemeVec pos == 1 then flagGrapheme else 0)
-            .|. (if VU.unsafeIndex wordVec pos == 1 then flagWord else 0)
-            .|. (if VU.unsafeIndex sentenceVec pos == 1 then flagSentence else 0)
-      identity = VU.generate (n + 1) id
+      flags
+        | needs == noNeeds = VU.replicate (n + 1) base
+        | otherwise =
+            VU.generate (n + 1) $ \pos ->
+              base
+                .|. (if VU.unsafeIndex graphemeVec pos then flagGrapheme else 0)
+                .|. (if VU.unsafeIndex wordVec pos then flagWord else 0)
+                .|. (if VU.unsafeIndex sentenceVec pos then flagSentence else 0)
+      identity = VU.enumFromN 0 (n + 1)
    in Stream
-        { stCps = VU.fromList origCps
-        , stOwner = VU.generate n id
+        { stCps = cpsVec
+        , stOwner = VU.slice 0 n identity
         , stBytePos = identity
         , stCharPos = identity
         , stByteOffs = identity

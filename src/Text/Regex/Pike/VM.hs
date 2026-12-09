@@ -193,6 +193,12 @@ data VMWorkspace s = VMWorkspace
   , wsClist :: !(MVU.MVector s Int)
   , wsNlist :: !(MVU.MVector s Int)
   , wsSeen :: !(MVU.MVector s Int)
+  , -- | Next free seen-generation stamp. Stamps increase
+    -- monotonically across runs sharing the workspace, so
+    -- a run never clears the seen array: clearing costs
+    -- O(m) per search, which dominates find-all over
+    -- programs with tens of thousands of instructions.
+    wsGen :: !(MVU.MVector s Int)
   , wsCapsS0 :: !(MVU.MVector s Int)
   , wsCapsS1 :: !(MVU.MVector s Int)
   , wsWorkS :: !(MVU.MVector s Int)
@@ -213,7 +219,8 @@ newVMWorkspace prog = do
   VMWorkspace stride
     <$> MVU.new n
     <*> MVU.new n
-    <*> MVU.new n
+    <*> MVU.replicate n 0
+    <*> MVU.replicate 1 1
     <*> MVU.new (n * stride)
     <*> MVU.new (n * stride)
     <*> MVU.new stride
@@ -268,7 +275,7 @@ runVMCountedWith ws prog stream startPos endLimit mode light = do
       stackTag = wsStackTag ws
       stackA = wsStackA ws
       stackB = wsStackB ws
-  MVU.set seen 0
+  gen0 <- MVU.unsafeRead (wsGen ws) 0
   let copyRow src dst rowOff = go 0
         where
           go s
@@ -426,9 +433,11 @@ runVMCountedWith ws prog stream startPos endLimit mode light = do
                     pc
                     (pos + 1)
                 go (i + 1) nlen' matched (steps + 1)
-      finish matched steps
-        | not matched = pure (Nothing, steps)
-        | otherwise = do
+      finish matched steps gen = do
+        MVU.unsafeWrite (wsGen ws) 0 (gen + 2)
+        if not matched
+          then pure (Nothing, steps)
+          else do
             ss <- take slots . VU.toList <$> VU.freeze bestS
             let pairs (a : b : rest) = (a, b) : pairs rest
                 pairs _ = []
@@ -504,4 +513,4 @@ runVMCountedWith ws prog stream startPos endLimit mode light = do
       isAnchored = case mode of
         Anchored -> True
         _ -> False
-  loop clist0 capsS0 nlist0 capsS1 1 startPos 0 False 0
+  loop clist0 capsS0 nlist0 capsS1 gen0 startPos 0 False 0
