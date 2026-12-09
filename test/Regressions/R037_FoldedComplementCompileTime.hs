@@ -16,33 +16,38 @@
 -- (starter plus marks multiset per segment); a feed
 -- matches a segment sequence exactly when the signatures
 -- agree, so restricted members resolve by map lookup.
+--
+-- The performance assertion is a tasty-bench benchmark
+-- against test/perf-baseline.csv: the threshold is the
+-- geometric mean of the fixed and buggy compile costs,
+-- which differ by an order of magnitude.
 module Regressions.R037_FoldedComplementCompileTime (tests) where
 
 import qualified Data.Text as T
-import Data.Time.Clock (diffUTCTime, getCurrentTime)
-import Test.Tasty (TestTree, testGroup)
-import Test.Tasty.HUnit (assertBool, assertEqual, testCase)
+import Test.Tasty (TestTree, localOption, mkTimeout, testGroup)
+import Test.Tasty.Bench (FailIfSlower (..), bench, nf)
+import Test.Tasty.HUnit (assertEqual, assertFailure, testCase)
 
 import Text.Regex.Pike
+import Text.Regex.Pike.Internal (compileProgram, programSize)
 
 tests :: TestTree
 tests =
   testGroup
     "037 folded complement compile time"
-    [ testCase "(?i)[^a] compiles fast" $ do
-        start <- getCurrentTime
-        case compile "(?i)[^a]" of
-          Left e -> error (T.unpack (errorMessage e))
-          Right re -> do
-            end <- isMatch re "b" `seq` getCurrentTime
-            assertBool
-              ("elapsed " ++ show (diffUTCTime end start))
-              (diffUTCTime end start < 1)
+    [ localOption (FailIfSlower 0) $
+        localOption (mkTimeout (60 * 1000000)) $
+          bench "(?i)[^a] compiles" $
+            nf
+              ( either (const 0) programSize
+                  . compileProgram defaultOptions
+              )
+              "(?i)[^a]"
     , testCase "negation-only members match by feed" $ do
         case compile "(?i)[^a]" of
-          Left e -> error (T.unpack (errorMessage e))
+          Left e -> assertFailure (T.unpack (errorMessage e))
           Right re -> do
-            assertEqual "" (Just (Span 0 2)) (matchSpan <$> find re "ß")
-            assertEqual "" Nothing (matchSpan <$> find re "A")
-            assertEqual "" Nothing (matchSpan <$> find re "a")
+            assertEqual "ß matches" (Just (Span 0 2)) (matchSpan <$> find re "ß")
+            assertEqual "A does not match" Nothing (matchSpan <$> find re "A")
+            assertEqual "a does not match" Nothing (matchSpan <$> find re "a")
     ]

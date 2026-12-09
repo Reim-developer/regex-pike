@@ -1,1 +1,6 @@
 Name,Mean (ps),2*Stdev (ps)
+regex-pike.regressions.010 class resolution cache.seed pattern compiles,4071452743659,0
+regex-pike.regressions.037 folded complement compile time.(?i)[^a] compiles,405955907374,0
+regex-pike.regressions.042 fragment suffix interning.2000-literal pattern compiles,285658007908,0
+regex-pike.regressions.048 CCC lookup scan.ccc=230 compiles,1327751000,0
+regex-pike.regressions.048 CCC lookup scan.twenty distinct CCC classes compile,25656475506,0
