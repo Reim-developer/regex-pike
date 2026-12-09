@@ -176,25 +176,29 @@ findCandidate st firstSet prefixes mLit extraOk start limit =
       | lo > hi = Nothing
       | candidate lo = Just lo
       | otherwise = scanWindow (lo + 1) hi
-    nextOccurrence lit from =
-      case
-        [ occ
-        | l <- liLiterals lit
-        , Just occ <- [findLiteral l from]
-        ] of
-        [] -> Nothing
-        occs -> Just (minimum occs)
-    findLiteral [] _ = Nothing
-    findLiteral lit@(h : _) from
-      | from >= limit = Nothing
-      | otherwise =
-          case VU.findIndex (== h) (VU.slice from (limit - from) cps) of
-            Nothing -> Nothing
-            Just off ->
-              let occ = from + off
-               in if literalAt lit occ
-                    then Just occ
-                    else findLiteral lit (occ + 1)
+    -- One scan for the next position whose code point
+    -- starts any required literal, then verify the
+    -- literals there. Searching each literal separately
+    -- rescans the remaining text for every absent
+    -- literal on every search, which is quadratic on
+    -- corpora containing only some of the literals.
+    nextOccurrence lit from
+      | any null (liLiterals lit) = Just from
+      | otherwise = go from
+      where
+        heads = mkFirstSet [h | (h : _) <- liLiterals lit]
+        go p
+          | p >= limit = Nothing
+          | otherwise =
+              case VU.findIndex
+                (firstSetMember heads)
+                (VU.slice p (limit - p) cps) of
+                Nothing -> Nothing
+                Just off ->
+                  let occ = p + off
+                   in if any (\l -> literalAt l occ) (liLiterals lit)
+                        then Just occ
+                        else go (occ + 1)
     literalAt [] _ = True
     literalAt (c : cs) p =
       p < stLen st && VU.unsafeIndex cps p == c && literalAt cs (p + 1)
