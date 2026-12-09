@@ -33,6 +33,14 @@ module Text.Regex.Pike.DFA
   ( DFAEnv
   , mkDFAEnv
   , searchWithDFA
+  , dfaWork
+  , dfaSteps
+  , dfaCacheWork
+  , dfaFwdStateCount
+  , dfaRevStateCount
+  , dfaFwdTransitionCount
+  , dfaRevTransitionCount
+  , dfaPointCount
   ) where
 
 import Control.Monad.ST (ST)
@@ -102,6 +110,13 @@ data DFAEnv = DFAEnv
   , envRevCacheSize :: !Int
   , envRevStart :: !(IntMap.IntMap StateId)
   , envWork :: !Int
+  , -- | Transition steps taken (cache hits and misses).
+    envSteps :: !Int
+  , -- | Cache entries examined by transition-cache size
+    -- queries. A maintained cardinality examines one
+    -- value; computing the size by traversal examines
+    -- every entry.
+    envCacheWork :: !Int
   }
 
 maxStates, maxTransitions, maxWork :: Int
@@ -143,6 +158,8 @@ mkDFAEnv prog =
     , envRevCacheSize = 0
     , envRevStart = IntMap.empty
     , envWork = 0
+    , envSteps = 0
+    , envCacheWork = 0
     }
   where
     points = VU.fromList (partitionPoints prog)
@@ -591,6 +608,20 @@ transitionKey env (StateId sid) classIdx bits =
 -- one lookup, not two. Cache cardinalities are tracked
 -- in the environment: IntMap.size traverses the whole
 -- cache, which made building many transitions quadratic.
+
+-- | Forward transition-cache cardinality and the number
+-- of cache entries examined to determine it: reading the
+-- maintained cardinality examines one value, where
+-- computing the size by traversal would examine every
+-- entry.
+fwdCacheSize :: DFAEnv -> (Int, Int)
+fwdCacheSize env = (envFwdCacheSize env, 1)
+
+-- | Reverse transition-cache cardinality and entries
+-- examined, as 'fwdCacheSize'.
+revCacheSize :: DFAEnv -> (Int, Int)
+revCacheSize env = (envRevCacheSize env, 1)
+
 fwdTransition ::
   StateId ->
   Int ->
@@ -599,12 +630,15 @@ fwdTransition ::
 fwdTransition sid classIdx bits = do
   env <- get
   let key = transitionKey env sid classIdx bits
+  modify' (\e -> e {envSteps = envSteps e + 1})
   case IntMap.lookup key (envFwdCache env) of
     Just target -> pure (Just target)
-    Nothing
-      | envFwdCacheSize env >= maxTransitions -> pure Nothing
-      | envWork env >= maxWork -> pure Nothing
-      | otherwise -> do
+    Nothing -> do
+      let (cacheSize, examined) = fwdCacheSize env
+      modify' (\e -> e {envCacheWork = envCacheWork e + examined})
+      if cacheSize >= maxTransitions || envWork env >= maxWork
+        then pure Nothing
+        else do
           (configs, matched, _) <- fwdStateById sid
           let targetState =
                 computeFwd (envProg env) env (configs, matched) classIdx bits
@@ -953,12 +987,15 @@ revTransition ::
 revTransition sid classIdx bits = do
   env <- get
   let key = transitionKey env sid classIdx bits
+  modify' (\e -> e {envSteps = envSteps e + 1})
   case IntMap.lookup key (envRevCache env) of
     Just target -> pure (Just target)
-    Nothing
-      | envRevCacheSize env >= maxTransitions -> pure Nothing
-      | envWork env >= maxWork -> pure Nothing
-      | otherwise -> do
+    Nothing -> do
+      let (cacheSize, examined) = revCacheSize env
+      modify' (\e -> e {envCacheWork = envCacheWork e + examined})
+      if cacheSize >= maxTransitions || envWork env >= maxWork
+        then pure Nothing
+        else do
           state <- revStateById sid
           let targetState = computeRev env state classIdx bits
               work = revStateSize state + revStateSize targetState
@@ -1212,3 +1249,39 @@ searchWithDFA ws env prog st startPos mode light
             _ -> do
               res <- pikeSearch
               pure (res, env2)
+
+-- ---------------------------------------------------------- counters
+
+-- | Epsilon-closure work (pc visits) spent building DFA
+-- transitions in this environment.
+dfaWork :: DFAEnv -> Int
+dfaWork = envWork
+
+-- | DFA transition steps taken (cache hits and misses).
+dfaSteps :: DFAEnv -> Int
+dfaSteps = envSteps
+
+-- | Cache entries examined by transition-cache size
+-- queries.
+dfaCacheWork :: DFAEnv -> Int
+dfaCacheWork = envCacheWork
+
+-- | Forward DFA states built.
+dfaFwdStateCount :: DFAEnv -> Int
+dfaFwdStateCount = envFwdCount
+
+-- | Reverse DFA states built.
+dfaRevStateCount :: DFAEnv -> Int
+dfaRevStateCount = envRevCount
+
+-- | Forward transitions cached.
+dfaFwdTransitionCount :: DFAEnv -> Int
+dfaFwdTransitionCount = envFwdCacheSize
+
+-- | Reverse transitions cached.
+dfaRevTransitionCount :: DFAEnv -> Int
+dfaRevTransitionCount = envRevCacheSize
+
+-- | Alphabet partition points.
+dfaPointCount :: DFAEnv -> Int
+dfaPointCount = VU.length . envPoints

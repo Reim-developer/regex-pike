@@ -25,6 +25,14 @@ module Text.Regex.Pike.Internal
   , DFAEnv
   , mkDFAEnv
   , searchWithDFA
+  , dfaWork
+  , dfaSteps
+  , dfaCacheWork
+  , dfaFwdStateCount
+  , dfaRevStateCount
+  , dfaFwdTransitionCount
+  , dfaRevTransitionCount
+  , dfaPointCount
   , runVM
   , runVMCounted
   , VMWorkspace
@@ -143,7 +151,19 @@ import Text.Regex.Pike.Unicode.Tables.Decode
   , decodeWords
   )
 import Text.Regex.Pike.Compiler (CompileParams (..), compileAst)
-import Text.Regex.Pike.DFA (DFAEnv, mkDFAEnv, searchWithDFA)
+import Text.Regex.Pike.DFA
+  ( DFAEnv
+  , dfaCacheWork
+  , dfaFwdStateCount
+  , dfaFwdTransitionCount
+  , dfaPointCount
+  , dfaRevStateCount
+  , dfaRevTransitionCount
+  , dfaSteps
+  , dfaWork
+  , mkDFAEnv
+  , searchWithDFA
+  )
 import Text.Regex.Pike.Error (Error)
 import Text.Regex.Pike.Parser (parsePattern)
 import Text.Regex.Pike.Prefilter (FirstSet, LiteralInfo (..), findCandidate, firstSetMember, isCandidateAt, mkFirstSet)
